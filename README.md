@@ -18,24 +18,24 @@ Renef runs Lua instead of JavaScript, the API is its own (`hook()`, `Module.*`, 
                                                           └─────────────────┘
 ```
 
-## Differences from renef-mcp
+## Relationship to renef-mcp
 
-There is already an MCP server for Renef:
-[ahmeth4n/renef-mcp](https://github.com/ahmeth4n/renef-mcp) on PyPI. This package exists because its core is built differently, and after running both against a real device, differently in
-ways that matter:
+There is another MCP server for Renef,
+[ahmeth4n/renef-mcp](https://github.com/ahmeth4n/renef-mcp). Since its 0.4.0
+release it also talks to `renef_server` over a direct framed TCP connection
+instead of scraping the `renef>` CLI prompt, so the two share the same wire
+protocol. The remaining differences are packaging and tool surface:
 
-| | android-renef-mcp (this package) | renef-mcp (ahmeth4n, 0.3.0) |
+| | android-renef-mcp (this package) | renef-mcp 0.4.0 |
 |---|---|---|
-| Talking to the device | Speaks the `renef_server` TCP protocol directly, over an adb forward | Launches the desktop `renef` CLI as a subprocess and scrapes its `renef>` prompt |
-| Multi-line Lua | Native, sent in one write | Broken; needs a second hex-encoding tool as a workaround |
-| Response framing | Every exec carries a nonce marker, runs exactly once, and times out loudly | Blind waits for the prompt; a hook firing mid-response bleeds into the next tool's output |
-| Spawn | Real startup gating (ptrace pause), first exec resumes it | Sends the legacy `--hook=` flag the server strips and ignores |
-| Memory search | `'DEADBEEF'` searches those bytes; spaced and wildcard patterns validated | `'DEADBEEF'` searches the ASCII text of that string — a silent wrong answer |
-| Native hooks | Lua callbacks (`onEnter`/`onLeave`), PLT/GOT via `caller=` | The `hookn` command, which installs no callbacks |
-| Tests | 50-check end-to-end suite over real MCP stdio | None |
+| Packaging | ~100 KB Python wheel (stdlib + `mcp`) | ~59 MB unpacked; ships Linux, macOS and Android binaries |
+| Device binaries | downloaded from this repo's pinned, CI-built release assets and SHA256-verified | bundled in the package |
+| Tool surface | 39 focused tools | 47 tools (broader catalog) |
 
-Upstream also ships ~9.5 MB of prebuilt host binaries and runs on Linux/macOS
-only; this package is ~100 KB of Python and runs anywhere Python and adb do.
+Upstream's bundled binaries are convenient offline, but they make the package
+much larger and couple each release to a binary set. This package keeps the
+wheel small and downloads the pinned, CI-built `renef_server`/`libagent.so`
+only when needed.
 
 Credit where due: the server lifecycle tools, framework detection, the Lua
 script library and the SSL-pinning knowledge base here are adapted from
