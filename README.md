@@ -32,16 +32,17 @@ ways that matter:
 | Spawn | Real startup gating (ptrace pause), first exec resumes it | Sends the legacy `--hook=` flag the server strips and ignores |
 | Memory search | `'DEADBEEF'` searches those bytes; spaced and wildcard patterns validated | `'DEADBEEF'` searches the ASCII text of that string — a silent wrong answer |
 | Native hooks | Lua callbacks (`onEnter`/`onLeave`), PLT/GOT via `caller=` | The `hookn` command, which installs no callbacks |
-| Tests | 45-check end-to-end suite over real MCP stdio | None |
+| Tests | 50-check end-to-end suite over real MCP stdio | None |
 
 Upstream also ships ~9.5 MB of prebuilt host binaries and runs on Linux/macOS
 only; this package is ~100 KB of Python and runs anywhere Python and adb do.
 
 Credit where due: the server lifecycle tools, framework detection, the Lua
 script library and the SSL-pinning knowledge base here are adapted from
-upstream's work (MIT, credited in their sections below).
+[ahmeth4n/renef-mcp](https://github.com/ahmeth4n/renef-mcp) (MIT) and the
+Renef examples (Apache-2.0), credited in their sections below.
 
-## Tools (38)
+## Tools (39)
 
 **Status and discovery** (no target needed)
 
@@ -106,10 +107,16 @@ upstream's work (MIT, credited in their sections below).
 - `renef_hook_java(class, method, signature, on_enter, on_leave)` — ART method
   hook. Classes in slash form (`com/example/Class`), JNI signatures. `args[0]`
   is the ArtMethod pointer, `args[1]` is `this`, `args[2..]` are the parameters,
-  and `args.skip = true` bypasses a void method
+  and `args.skip = true` bypasses a void method. `onLeave` can replace the
+  result; for a String, `retval.value` is the original and returning
+  `JNI.string("new")` replaces it
+- `renef_java_method_info(class, method, signature)` — inspect the ART record
+  behind a Java method: ArtMethod address, flags, entry point, native/static/
+  hooked state, and for native methods the bound JNI function. This is the way
+  to confirm a `renef_hook_java` hook (`hooked=true`)
 - `renef_list_hooks()` / `renef_unhook(hook_id | "all")` — native hooks only.
   Java hooks aren't in the upstream registry; they're cleared on the next
-  attach/spawn
+  attach/spawn (use `renef_java_method_info` to confirm one)
 - `renef_watch(seconds)` — capture hook/strace output for a window. Blocks the
   session exclusively, capped at 60s, and shows nothing if the app does nothing
 
@@ -117,10 +124,11 @@ upstream's work (MIT, credited in their sections below).
 
 - `renef_backtrace()` — current-thread call stack
 
-**Script library** (vendored from [ahmeth4n/renef-mcp](https://github.com/ahmeth4n/renef-mcp), MIT)
+**Script library** (vendored from [ahmeth4n/renef-mcp](https://github.com/ahmeth4n/renef-mcp), MIT, and the Renef examples, Apache-2.0; both licenses ship in `renef_mcp/scripts/`)
 
-- `renef_list_scripts()` — 18 bundled examples: hook demos, tracing, and working
-  bypasses like `flutter_ssl`, `ssl_unpin` and `root_bypass`
+- `renef_list_scripts()` — 19 bundled examples: hook demos, tracing, working
+  bypasses like `flutter_ssl`, `ssl_unpin` and `root_bypass`, plus
+  `java_hook_engine_test` for the ART hook engine
 - `renef_get_script(name)` — the Lua source, ready for `renef_load_script`
 
 **Technique knowledge base** (vendored from ahmeth4n/renef-mcp, MIT)
@@ -229,15 +237,15 @@ A small Makefile wraps the usual loop (it is not the Renef build — device
 binaries are built in the renef checkout as shown above):
 
 ```
-make test          # 62 offline unit tests, no device needed
-make e2e           # 45-check suite on a connected device
+make test          # 65 offline unit tests, no device needed
+make e2e           # 50-check suite on a connected device
 make check         # compileall + unit tests
 make wheel         # sdist + wheel into dist/
 make lab N=0x4     # run one Frida_Labs verification live
 ```
 
-`tests/`, `skills/` and `reports/` are gitignored; on a fresh clone the test
-targets say so instead of failing.
+`tests/` and `reports/` are gitignored; on a fresh clone the test targets say
+so instead of failing.
 
 ## Planned integration
 
@@ -250,5 +258,6 @@ standalone source.
 
 Apache-2.0, © 2026 FlyPhantomFly. The bundled Lua scripts and technique
 documents come from [ahmeth4n/renef-mcp](https://github.com/ahmeth4n/renef-mcp)
-and are MIT (© 2025 Byteria; license texts live in `renef_mcp/scripts/` and
-`renef_mcp/techniques/`).
+(MIT, © 2025 Byteria) and the Renef examples (Apache-2.0, © Byterialab).
+License texts live in `renef_mcp/scripts/` (MIT and Apache-2.0) and
+`renef_mcp/techniques/` (MIT).

@@ -32,8 +32,10 @@ mcp = FastMCP(
         "Workflow: renef_status -> renef_attach(pid) or renef_spawn(package) -> "
         "renef_exec(lua) / hook tools. Read resource renef://docs/lua-api for the full "
         "Lua API (Module/Memory/hook/Java/Syscall/Thread/File/OS/KCov). Renef is NOT "
-        "Frida: no Interceptor/Java.perform. Java class names use slashes, e.g. "
-        "'com/example/Class'. Use pcall() around hooks for classes that may not exist."
+        "Frida: no Interceptor/Java.perform. Renef 0.4.0 has its own "
+        "NativeFunction(addr[, retType[, argTypes]]) for calling native code. "
+        "Java class names use slashes, e.g. 'com/example/Class'. Use pcall() "
+        "around hooks for classes that may not exist."
     ),
 )
 
@@ -80,6 +82,15 @@ def _hexdump(data: bytes, base: int) -> str:
         ascii_part = "".join(chr(b) if 32 <= b < 127 else "." for b in row)
         lines.append(f"0x{base + off:016x}  {hex_part}  |{ascii_part}|")
     return "\n".join(lines)
+
+
+def _is_offset(value: str) -> bool:
+    """True when *value* is a plain decimal/0x-hex offset (not a symbol name)."""
+    try:
+        _to_int(value, "offset")
+        return True
+    except ValueError:
+        return False
 
 
 def _to_int(value: str, what: str) -> int:
@@ -771,10 +782,27 @@ def renef_sections(lib: str) -> str:
 @mcp.tool()
 def renef_hook_generate(lib: str, symbol_or_offset: str = "") -> str:
     """Generate a ready-to-run Lua hook template (upstream `hookgen` command).
-    With a symbol it resolves the offset first (needs a session):
-    renef_hook_generate("libc.so", "fopen") or renef_hook_generate("libc.so", "0x1a2b3")."""
+    With an exported symbol it resolves the offset first (needs a session):
+    renef_hook_generate("libc.so", "fopen") or renef_hook_generate("libc.so", "0x1a2b3").
+    Symbols are resolved here because upstream's hookgen treats a leading-hex
+    symbol such as "fopen" as offset 0xf."""
     _require_session()
-    return _truncate(str(MANAGER.call(lambda c: c.hookgen(lib, symbol_or_offset))))
+    selector = symbol_or_offset.strip()
+    if selector and not _is_offset(selector):
+        # Upstream's `hookgen <lib> <selector>` first tries sscanf("%x"), so a
+        # symbol whose name starts with hex digits ("fopen" -> 0xf) is silently
+        # taken as an offset. Resolve exported symbols to an explicit offset.
+        def _resolve(client):
+            return client.module_exports(lib.strip())
+
+        matches = MANAGER.call(_resolve)
+        match = next((i for i in matches if i.get("name") == selector), None)
+        if match is None:
+            raise RenefError(
+                f"symbol {selector!r} is not exported by {lib!r}; use an offset "
+                "or check renef_module_exports")
+        selector = f"0x{match['offset']:x}"
+    return _truncate(str(MANAGER.call(lambda c: c.hookgen(lib, selector))))
 
 
 @mcp.tool()
@@ -850,7 +878,11 @@ def renef_hook_java(class_name: str, method: str, signature: str, on_enter: str 
     """Install a Java method hook. class_name in JNI slash format (e.g. "com/example/Class"),
     signature in JNI format (e.g. "(Ljava/lang/String;)Z").
     arg layout: args[0]=ArtMethod* (ignore), args[1]=this (instance methods), args[2..]=parameters.
-    Use on_enter="args.skip = true" to bypass void methods. Wrap uncertain classes in pcall via renef_exec."""
+    Use on_enter="args.skip = true" to bypass void methods. onLeave may return a
+    replacement value; for a String result use retval.value for the original and
+    return JNI.string("new") to replace it. Confirm the hook with
+    renef_java_method_info (hooked=true); Java hooks do not appear in
+    renef_list_hooks. Wrap uncertain classes in pcall via renef_exec."""
     _require_session()
     lua = (
         f"hook({quote(class_name.strip())}, {quote(method.strip())}, {quote(signature.strip())}, "
@@ -862,6 +894,32 @@ def renef_hook_java(class_name: str, method: str, signature: str, on_enter: str 
     )
     _run_lua(lua, total_cap=15.0)
     return f"java hook installed: {class_name}.{method} {signature}"
+
+
+@mcp.tool()
+def renef_java_method_info(class_name: str, method: str, signature: str) -> str:
+    """Inspect one Java method's ART record (upstream Java.methodInfo).
+    class_name uses JNI slashes; signature is the JNI signature.
+    Reports the ArtMethod address, access flags, entry point, native/static/
+    hooked state, and for native methods the bound JNI function. Use it to
+    confirm a renef_hook_java hook (hooked=true) or to read the original entry
+    point. The three-string lookup may run the class's static initializer."""
+    _require_session()
+    lua = f"""
+local info, err = Java.methodInfo({quote(class_name.strip())}, {quote(method.strip())}, {quote(signature.strip())})
+if not info then error("Java.methodInfo: " .. tostring(err)) end
+print(string.format("method: 0x%x", info.method))
+print(string.format("flags: 0x%x", info.flags))
+print(string.format("entry: 0x%x", info.entry))
+print("native: " .. tostring(info.native))
+print("static: " .. tostring(info.static))
+print("hooked: " .. tostring(info.hooked))
+if info.jni ~= nil then
+  print(string.format("jni: 0x%x", info.jni))
+  if info.bound ~= nil then print("bound: " .. tostring(info.bound)) end
+end
+"""
+    return _truncate(_run_lua(lua, total_cap=15.0))
 
 
 @mcp.tool()
@@ -1015,7 +1073,9 @@ def resource_lua_api() -> str:
         "hook(lib, offset, {onEnter=function(args) end, onLeave=function(retval) return retval end})\n"
         'hook("com/example/Class", "method", "(Ljava/lang/String;)Z", {onEnter=function(args) args.skip=true end})\n'
         "Module.list/exports/symbols | Memory.read/write/patch/readU8..U64/search | "
-        "Java.use(cls):call(m,sig,...) | Syscall.trace(...) | Thread.backtrace()"
+        "Java.use(cls):call(m,sig,...) | Java.methodInfo(cls, m, sig) | "
+        "Java.enumerateLoadedClasses() | NativeFunction(addr[, retType[, argTypes]]) | "
+        "Syscall.trace(...) | Thread.backtrace()"
     )
 
 
@@ -1024,7 +1084,9 @@ def renef_expert(task: str = "hook a function and log its arguments") -> str:
     """Guidance prompt for writing Renef Lua instrumentation scripts."""
     return (
         "You are writing Lua scripts for Renef (Android ARM64 dynamic instrumentation). "
-        "You are NOT writing Frida code: no Interceptor.attach, no Java.perform, no NativeFunction.\n\n"
+        "You are NOT writing Frida code: no Interceptor.attach, no Java.perform. "
+        "Renef 0.4.0 does have its own NativeFunction(addr[, retType[, argTypes]]) "
+        "for calling native code; do not confuse it with Frida's.\n\n"
         f"Task: {task}\n\n"
         "Workflow:\n"
         "1. renef_status - verify server + session.\n"
@@ -1032,12 +1094,16 @@ def renef_expert(task: str = "hook a function and log its arguments") -> str:
         "3. Discover with renef_module_list / renef_module_exports('libtarget.so', filter='...') "
         "or renef_exec('print(Module.list())'). NEVER guess offsets.\n"
         "4. Install hooks with renef_hook_native / renef_hook_java, or complex logic via "
-        "renef_exec with hook(). Wrap possibly-missing classes in pcall.\n"
+        "renef_exec with hook(). Wrap possibly-missing classes in pcall. Inspect Java "
+        "methods with renef_java_method_info or Java.methodInfo(cls, m, sig); "
+        "Java.enumerateLoadedClasses() lists loaded classes.\n"
         "5. Capture output with renef_watch(seconds) or renef_exec prints.\n"
-        "6. Clean up with renef_unhook('all').\n\n"
+        "6. Clean up with renef_unhook('all') (native hooks). Java hooks are not in "
+        "that registry; they are cleared on the next attach or spawn.\n\n"
         "Critical rules: Java class names use slashes (com/example/Class); void-method bypasses "
-        "need args.skip=true in onEnter; onLeave may return a new value (integer/boolean/JNI.string); "
-        "use print() for all logging; find offsets via Module.exports, never hardcode addresses.\n"
+        "need args.skip=true in onEnter; onLeave may return a new value (integer/boolean). "
+        "For a String, retval.value is the original and returning JNI.string('new') replaces it. "
+        "Use print() for all logging; find offsets via Module.exports, never hardcode addresses.\n"
         "Full API reference: read resource renef://docs/lua-api."
     )
 

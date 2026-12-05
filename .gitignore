@@ -6,7 +6,6 @@ dist/
 build/
 .ruff_cache/
 .pytest_cache/
-skills/
 tests/
 reports/
 scripts/Frida_Labs_Examples/README.md
