@@ -1,0 +1,41 @@
+# Review checklist — android-renef-mcp
+
+## Tool registry and schemas
+
+- Every `@mcp.tool()` function has a matching entry in `server.py`'s tool list; no dead parameters.
+- Descriptions match behavior: `renef_hook_native(caller=)` selects PLT/GOT; `renef_spawn` really gates with `--pause`; `renef_mem_scan` without `module` is the limited upstream path; `renef_hook_generate` resolves exported symbols before calling `hookgen`; `renef_java_method_info` wraps `Java.methodInfo`.
+- Heavy outputs are truncated (`_truncate`, `MAX_OUTPUT_CHARS`).
+
+## Protocol and session state
+
+- One connection, one lock; no method touches `client._sock` outside the manager lock.
+- `exec()`: no blind retry; nonce marker; explicit timeout; `_needs_resync` set on timeout and cleared on success/resync.
+- `hooks()` retries without resyncing between attempts (resync would discard the queued listing); `unhook("all")` has a raw-command fallback.
+- `watch_collect()` enters/leaves watch cleanly and never eats the agent's trailing `OK`.
+- No time-of-check/time-of-use races on the single client's `_needs_resync` flag.
+
+## Input validation and Lua generation
+
+- All host-controlled strings (module, lib, class, method, signature, paths) go through `lua.quote()` or a strict regex — never f-string interpolation into quotes.
+- Hex patterns go through `normalize_hex_pattern()` before reaching `ms` or `Memory.search`.
+- Package names are validated before `SessionManager._reset_client()` and before any shell command.
+- CLI tokens for `sec`/`hookgen` pass `_safe_token()`.
+
+## adb / deploy
+
+- `su -c` payloads are a single shell string; adb joins argv with spaces.
+- Deploy uses temp push + root rename (in-use files can't be overwritten), md5 verification, chmod, and `chcon u:object_r:app_data_file:s0` on the agent.
+- `source="auto|build|download"` precedence: RENEF_BIN_DIR → local build → pinned release download; caches under `~/.cache/android-renef-mcp/<version>` and verifies SHA256 against the release's `SHA256SUMS.txt`.
+- Download failures never leave partial files that look valid.
+
+## Content and packaging
+
+- `renef_mcp/scripts/*.lua` and `renef_mcp/techniques/**` are intact; upstream license attribution (MIT for ahmeth4n scripts, Apache-2.0 for Renef examples) and LICENSE files stay in place.
+- Wheel contains all data files; wheel installs and boots as a standalone console script (`android-renef-mcp`).
+- README tool count matches `tools/list`; docs don't claim gotchas that were removed.
+
+## Tests
+
+- Offline unit tests cover framing, validation, quoting, session state, deploy modes, and data loaders.
+- E2E suite needs a device; its skips/failures must be attributed to environment vs code explicitly.
+- Any behavioral fix has a regression test.
