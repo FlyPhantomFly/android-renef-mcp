@@ -22,6 +22,7 @@ Call `renef_status`. Confirm four things: the right device, a forward that belon
 | App already running | `renef_attach(pid)` |
 | Need hooks in place before app code runs | `renef_spawn(package)`, then install hooks with the first `renef_exec` |
 | Attach returns `no response from server` | Restart the app and attach again, or use spawn. Do not keep retrying the same pid: each try can block for 60s |
+| Attach is accepted, then `agent eval failed ... Failed to connect to agent`, and the app has a new pid | Injection crashed the app. See the `SIGTRAP` row in section 5 |
 | Target checks `TracerPid` | Prefer attach. Spawn holds the process with ptrace until it resumes |
 
 The first `renef_exec` or `renef_load_script` after a spawn resumes the app. Hooks for a library that is not loaded yet are deferred and installed when it loads.
@@ -79,4 +80,4 @@ After a crash or timeout, check that the app is still alive before trusting late
 
 ## 6. Clean up
 
-`renef_unhook("all")` removes native hooks. Java hooks stay until the next attach or spawn. Finish with `renef_disconnect`, and stop the server if you started it. In the report, give the app version, library name and build ID with every offset.
+`renef_unhook("all")` removes native hooks. Java hooks stay until the next attach or spawn, or a server stop; `renef_disconnect` alone leaves every hook running in the app. Finish with `renef_disconnect`, and stop the server if you started it. In the report, give the app version, library name and build ID with every offset.

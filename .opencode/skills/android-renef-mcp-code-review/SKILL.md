@@ -39,13 +39,14 @@ Before the e2e run:
 
 - More than one adb device: `export RENEF_SERIAL=<serial>` (or `ANDROID_SERIAL`). Without it, adb-backed tools refuse with `more than one adb device is attached`. The suite's own `adb` helper calls also read `ANDROID_SERIAL`, so set that one too.
 - Launch the test app fresh (force-stop it, then start it). The suite attaches to a running process first, and attaching to a long-running instance has failed. One failed attach makes every later check fail too, so report it as one failure, not many.
-- Note whether `renef_server` was running, and leave it as you found it.
+- Note whether `renef_server` was running, and leave it as you found it. The suite does not start it (use `renef_server_start`), and it restarts the server near the end, so stop it afterwards if it was not running before.
+- Root-hiding modules can block injection. If attach is accepted but the target then dies with `SIGTRAP` at an address ending in `060`, the app cannot see `/data/local/tmp`. Report it as an environment failure; changing the hiding config is the user's call.
 
 If the `renef` MCP namespace is connected, call `renef_status` and `tools/list`; compare the tool count and each tool's input schema against `server.py`. If the device is unavailable, record that as a limitation — never report a skipped check as passed.
 
 ### 3. Review the change
 
-Read `references/review-checklist.md` first. Focus on changed files, then contracts they touch: tool schema vs implementation, `_SERIALIZE`-style state ownership, adb command construction, docs claims, and data files. For every finding record:
+Read `references/review-checklist.md` first. Focus on changed files, then contracts they touch: tool schema vs implementation, state owned by the `SessionManager` lock, adb command construction, docs claims, and data files. For every finding record:
 
 - `file:line`
 - what is wrong and the impact

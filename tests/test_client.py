@@ -5,7 +5,7 @@ from renef_mcp import client as client_module
 from renef_mcp.client import (ConnectionLost, RenefClient, RenefError, clamp_timeout,
                               validate_package)
 
-from helpers import FakeSocket, FastClock, Responder, done, lua_error, marker
+from helpers import FakeSocket, FastClock, Responder, done, lua_error
 
 
 def make_client(responder):

@@ -2,7 +2,7 @@
 
 ## Tool registry and schemas
 
-- Every `@mcp.tool()` function has a matching entry in `server.py`'s tool list; no dead parameters.
+- Every tool is registered with `@tool()` (worker thread) and appears in `tools/list`; no dead parameters. The README lists each tool with its real parameter names.
 - Descriptions match behavior: `renef_hook_native(caller=)` selects PLT/GOT; `renef_spawn` really gates with `--pause`; `renef_mem_scan` without `module` is the limited upstream path; `renef_hook_generate` resolves exported symbols before calling `hookgen`; `renef_java_method_info` wraps `Java.methodInfo`.
 - Heavy outputs are truncated (`_truncate`, `MAX_OUTPUT_CHARS`).
 
@@ -12,8 +12,8 @@
 - `exec()`: user code compiled with `load()`; nonce marker; one `timeout` passed to the server as `--timeout`; no blind retry; explicit timeout; `_needs_resync` set on timeout and cleared on success/resync; EOF/send failure raises `ConnectionLost` and closes the session.
 - Every adb call goes through `adb.device_adb()` (serial from `RENEF_SERIAL`/`ANDROID_SERIAL`, or the only device). `ensure_forward()` rejects a forward on the port that belongs to another device or destination.
 - Tools are registered with `tool()` (worker threads). Target checks and target work happen under one lock (`with_target`, `exec`, or `MANAGER.lock`).
-- `hooks()` retries without resyncing between attempts (resync would discard the queued listing); `unhook("all")` has a raw-command fallback.
-- `watch_collect()` enters/leaves watch cleanly and never eats the agent's trailing `OK`.
+- `hooks()` is a single request (0.4.0 frames the reply); `unhook("all")` removes the listed ids and falls back to a literal `unhook all`.
+- `watch_collect()` enters and leaves watch cleanly, keeps hook output lines (including a line that is exactly `OK`), and drops only the banner and completion markers.
 - No time-of-check/time-of-use races on the single client's `_needs_resync` flag.
 
 ## Input validation and Lua generation

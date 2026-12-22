@@ -62,6 +62,6 @@ This skill checks the wire-level assumptions that were learned the hard way. Eve
 ## Method
 
 1. Read the relevant source with line numbers; quote the exact code for each finding.
-2. Prefer a deterministic offline reproduction: a fake socket in a unit test for framing, a temp dir for deploy, a monkeypatched `adb.run_adb` for shell calls.
+2. Prefer a deterministic offline reproduction: a fake socket in a unit test for framing, a temp dir for deploy, a patched `adb.device_adb` (device commands) or `adb.run_adb` (adb itself) for shell calls.
 3. Only use the live device for behavior that cannot be reproduced offline; record server/target state before and after.
 4. Output: prioritized `file:line` list with impact, evidence, and the smallest fix. Separate confirmed bugs from hypotheses; do not edit product code.

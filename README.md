@@ -30,7 +30,7 @@ completion marker. The other differences are packaging and tool surface:
 
 | | android-renef-mcp (this package) | renef-mcp 0.4.0 |
 |---|---|---|
-| Packaging | ~100 KB Python wheel (stdlib + `mcp`) | ~59 MB unpacked; ships Linux, macOS and Android binaries |
+| Packaging | ~120 KB Python wheel (stdlib + `mcp`) | ~59 MB unpacked; ships Linux, macOS and Android binaries |
 | Device binaries | downloaded from this repo's pinned, CI-built release assets and SHA256-verified | bundled in the package |
 | Tool surface | 39 focused tools | 47 tools (broader catalog) |
 
@@ -69,7 +69,8 @@ Renef examples (Apache-2.0), credited in their sections below.
   inject the agent. The first exec auto-resumes it, or call `renef_resume`
   without a script
 - `renef_resume()` — resume a spawn-gated process
-- `renef_disconnect()` — close the session; the target keeps running
+- `renef_disconnect()` — close the session; the target keeps running, and so
+  do its hooks until the next attach/spawn or a server stop
 
 **Execution**
 
@@ -110,19 +111,19 @@ Renef examples (Apache-2.0), credited in their sections below.
   by default; pass `caller="libtarget.so"` for the PLT/GOT backend. Callbacks
   are Lua statements over `args[0..7]` (onEnter) and `retval` (onLeave). Find
   offsets with `renef_module_exports` first
-- `renef_hook_java(class, method, signature, on_enter, on_leave)` — ART method
+- `renef_hook_java(class_name, method, signature, on_enter, on_leave)` — ART method
   hook. Classes in slash form (`com/example/Class`), JNI signatures. `args[0]`
   is the ArtMethod pointer, `args[1]` is `this`, `args[2..]` are the parameters,
   and `args.skip = true` bypasses a void method. `onLeave` can replace the
   result; for a String, `retval.value` is the original and returning
   `JNI.string("new")` replaces it
-- `renef_java_method_info(class, method, signature)` — inspect the ART record
+- `renef_java_method_info(class_name, method, signature)` — inspect the ART record
   behind a Java method: ArtMethod address, flags, entry point, native/static/
   hooked state, and for native methods the bound JNI function. This is the way
   to confirm a `renef_hook_java` hook (`hooked=true`)
 - `renef_list_hooks()` / `renef_unhook(hook_id | "all")` — native hooks only.
   Java hooks aren't in the upstream registry; they're cleared on the next
-  attach/spawn (use `renef_java_method_info` to confirm one)
+  attach/spawn or a server stop (use `renef_java_method_info` to confirm one)
 - `renef_watch(seconds)` — capture hook/strace output for a window. Holds the
   session (other session tools wait), capped at 60s, and shows nothing if the
   app does nothing. Output from a hook your own script triggers comes back in
@@ -154,7 +155,8 @@ code.
 
 ## Usage
 
-Requirements: Python 3.10+, `adb`, and a rooted ARM64 device. The Renef binaries
+Requirements: Python 3.10+, `adb`, and a rooted ARM64 device on which apps can
+read `/data/local/tmp` (the agent library is injected from there). The Renef binaries
 themselves you have two ways to get:
 
 - **No build needed.** `renef_server_deploy()` downloads `renef_server` and `libagent.so` that CI builds from the pinned renef source (see
@@ -240,6 +242,11 @@ reusing it; remove that forward or set `RENEF_PORT` to a free port.
 - If the server or the target goes away, the call says the connection was
   lost and the session is closed; attach or spawn again. `renef_server_stop`
   and `renef_server_restart` close the session themselves.
+- `attach(...) was accepted but agent eval failed ... Failed to connect to
+  agent`, with the app restarting under a new pid, means the app crashed while
+  the agent was injected (`adb logcat -b crash` shows a `SIGTRAP`). The usual
+  cause is a root-hiding module, such as SUSFS's `sus_path`, hiding
+  `/data/local/tmp` from apps.
 
 A session then looks like this:
 
@@ -280,8 +287,10 @@ make lab N=0x4     # run one Frida_Labs verification live
 The offline unit tests are in `tests/` and run in CI on Python 3.10 to 3.14.
 The device suites (`test_e2e.py`, the Frida_Labs harness) and `reports/` are
 kept local and gitignored; on a fresh clone `make e2e` and `make lab` say so
-instead of failing. With several devices attached, export `RENEF_SERIAL` (or
-`ANDROID_SERIAL`) before `make e2e` or `make lab`.
+instead of failing. With several devices attached, export `RENEF_SERIAL` and
+`ANDROID_SERIAL` before `make e2e` or `make lab`. The device suite expects
+`renef_server` to be running and the test app freshly started; it restarts the
+server near the end, so stop it afterwards if it was not running before.
 
 Releases: pushing a `v*` tag runs one workflow that tests, builds the device
 binaries from the pinned Renef commit, attaches them to the GitHub release,

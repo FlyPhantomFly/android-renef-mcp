@@ -514,7 +514,11 @@ def renef_server_logs(lines: int = 60) -> str:
 
 @tool()
 def renef_attach(pid: int) -> str:
-    """Attach to a running process and inject the renef agent."""
+    """Attach to a running process and inject the renef agent.
+    If attach is accepted but the agent never answers (Failed to connect to agent)
+    and the app restarts with a new pid, injection failed inside the app: often a
+    root-hiding module (e.g. SUSFS sus_path) hides /data/local/tmp, where the agent
+    library lives."""
     with MANAGER.lock:
         return _attach(int(pid))
 
@@ -531,7 +535,10 @@ def _attach(pid: int) -> str:
     except Exception as e:
         MANAGER.disconnect()
         raise RenefError(
-            f"attach({pid}) was accepted but agent eval failed - injection may have failed: {e}"
+            f"attach({pid}) was accepted but agent eval failed - injection may have failed: {e}\n"
+            "If the app restarted with a new pid, it crashed during injection. Check that "
+            "/data/local/tmp is visible to apps (root-hiding modules such as SUSFS can hide "
+            "it) and look for a SIGTRAP in 'adb logcat -b crash'."
         ) from e
     return f"attached to pid {new_pid}. Use renef_exec to run Lua in it."
 
@@ -568,7 +575,9 @@ def renef_resume() -> str:
 
 @tool()
 def renef_disconnect() -> str:
-    """Close the current target session (does not kill the target process)."""
+    """Close the current target session (does not kill the target process).
+    Hooks stay active in the app: remove native ones with renef_unhook("all")
+    first. All hooks are removed on the next attach/spawn or a server stop."""
     was = MANAGER.is_active()
     MANAGER.disconnect()
     return "session closed" if was else "no session was open"
@@ -1009,7 +1018,9 @@ def renef_list_hooks() -> str:
 
 @tool()
 def renef_unhook(hook_id: str) -> str:
-    """Remove a hook by id (from renef_list_hooks), or "all" to remove every hook."""
+    """Remove a native hook by id (from renef_list_hooks), or "all" to remove every
+    native hook. Java hooks cannot be removed individually; they go away on the
+    next attach/spawn or a server stop."""
     _require_session()
     with MANAGER.lock:  # listing and removal must see the same hooks
         return _unhook(str(hook_id).strip())
@@ -1051,8 +1062,11 @@ def _unhook(s: str) -> str:
 
 @tool()
 def renef_watch(seconds: float = 5.0) -> str:
-    """Collect hook output for a time window (blocks, exclusive). Install hooks first
+    """Collect hook output for a time window. Install hooks first
     (renef_hook_native / renef_hook_java), then call this to capture their prints.
+    Other session tools wait until the window ends, so trigger the app from
+    outside (adb or by hand). Output from a hook that your own renef_exec script
+    triggers comes back in that exec's reply, not here.
     seconds capped at 60."""
     _require_session()
     seconds = max(0.5, min(float(seconds), 60.0))
@@ -1163,7 +1177,8 @@ def renef_expert(task: str = "hook a function and log its arguments") -> str:
         "Java.enumerateLoadedClasses() lists loaded classes.\n"
         "5. Capture output with renef_watch(seconds) or renef_exec prints.\n"
         "6. Clean up with renef_unhook('all') (native hooks). Java hooks are not in "
-        "that registry; they are cleared on the next attach or spawn.\n\n"
+        "that registry; they are cleared on the next attach or spawn, or a server stop. "
+        "renef_disconnect alone leaves every hook running.\n\n"
         "Critical rules: Java class names use slashes (com/example/Class); void-method bypasses "
         "need args.skip=true in onEnter; onLeave may return a new value (integer/boolean). "
         "For a String, retval.value is the original and returning JNI.string('new') replaces it. "

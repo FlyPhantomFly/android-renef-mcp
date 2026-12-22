@@ -41,7 +41,7 @@ For each workaround in `client.py`, check whether the upstream reason still exis
 
 1. `renef_mcp/BINARIES_PIN`: full 40-character commit.
 2. Scripts: copy changed files to **both** `renef_mcp/scripts/` and `scripts/examples/`, unmodified. Check with `diff -rq renef_mcp/scripts scripts/examples`; only `LICENSE` may differ. New Renef examples are Apache-2.0.
-3. Tool descriptions, server instructions, `resource_lua_api` fallback and `renef_expert` in `server.py`.
+3. Tool descriptions, server instructions and `renef_expert` in `server.py`, and `renef_mcp/docs/lua-api.md`.
 4. README: tool and script counts, limits, comparison table. Check claims about renef-mcp against its published package.
 5. Skills: `renef-instrumentation` for API changes, `renef-protocol-audit` for protocol changes.
 6. `Solution_*.md`: each embeds its `.lua` file verbatim. Change both.

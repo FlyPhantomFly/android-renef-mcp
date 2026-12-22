@@ -259,6 +259,19 @@ class ServerLifecycleTests(unittest.TestCase):
         disc.assert_called_once()
         self.assertIn("session closed", out)
 
+    def test_failed_injection_names_hidden_agent_path(self):
+        # Seen on a device where SUSFS hides /data/local/tmp from apps: attach
+        # is accepted, then the agent never answers.
+        with mock.patch.object(server.MANAGER, "attach", return_value=4242), \
+             mock.patch.object(server, "_run_lua",
+                               side_effect=RenefError("ERROR: Failed to connect to agent")), \
+             mock.patch.object(server.MANAGER, "disconnect") as disc:
+            with self.assertRaises(RenefError) as ctx:
+                server.renef_attach(4242)
+        disc.assert_called_once()
+        self.assertIn("Failed to connect to agent", str(ctx.exception))
+        self.assertIn("/data/local/tmp", str(ctx.exception))
+
     def test_server_pid_propagates_adb_errors(self):
         # F1: "could not ask" is not "not running"
         with mock.patch.object(server.adb, "device_adb",

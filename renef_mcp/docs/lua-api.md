@@ -56,7 +56,9 @@ through `NativeFunction` or a `Java.use` call) comes back in that script's reply
   `retval.value` holds its text. Return a replacement like `onLeave` above.
 - Error text names the reason, for example a missing class or method.
 - Java hooks are not listed by `hooks`/`renef_list_hooks` and are not removed
-  by `unhook`; they are restored when the agent connection closes.
+  by `unhook`; they are restored when the agent connection closes, which the
+  server does on the next attach/spawn or when it stops. Closing the MCP
+  session (`renef_disconnect`) leaves every hook, native or Java, in place.
 
 ### `Interceptor`
 
