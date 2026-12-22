@@ -1,28 +1,170 @@
-name: Publish android-renef-mcp to PyPI
+name: Release android-renef-mcp
+
+# One release, in order: test -> build device binaries -> attach them to the
+# GitHub release -> publish to PyPI. renef_server_deploy(source="download")
+# fetches the binaries of the release that matches the package version, so
+# PyPI must never go live before they are attached.
+#
+# The file name is part of the PyPI trusted publisher (with environment
+# "pypi"). Do not rename this file without updating the publisher on PyPI.
 
 on:
   push:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to (re)attach binaries to. Leave empty to only build them as a workflow artifact. Never publishes to PyPI."
+        required: false
+
+permissions:
+  contents: read
 
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  check-version:
+    name: Tag matches package version
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml)
+          if [ "v$version" != "$TAG" ]; then
+            echo "tag $TAG does not match pyproject.toml version $version" >&2
+            exit 1
+          fi
+
+  build-binaries:
+    name: renef_server + libagent.so (pinned source, NDK r27c)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read pinned renef source
+        id: pin
+        run: |
+          pin=$(cat renef_mcp/BINARIES_PIN)
+          echo "Building from $pin"
+          commit=${pin##*@}
+          if ! [[ "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "BINARIES_PIN must name a full 40-character commit" >&2
+            exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Check out pinned renef source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Byterialab/renef
+          ref: ${{ steps.pin.outputs.commit }}
+          path: renef-src
+          persist-credentials: false
+
+      - name: Install Android NDK r27c
+        env:
+          # SHA-1 published in https://dl.google.com/android/repository/repository2-3.xml
+          NDK_SHA1: 090e8083a715fdb1a3e402d0763c388abb03fb4e
+        run: |
+          curl -fsSL --retry 3 -o ndk.zip https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+          echo "$NDK_SHA1  ndk.zip" | sha1sum -c -
+          unzip -q ndk.zip -d "$GITHUB_WORKSPACE/ndk"
+          echo "NDK=$GITHUB_WORKSPACE/ndk/android-ndk-r27c" >> "$GITHUB_ENV"
+
+      # capstone 5.0.3's default `make all` also cross-builds its test suite,
+      # which dies in the linker (OOM) on CI runners. The library itself is
+      # unaffected: disable only the tests, library sources and flags unchanged.
+      - name: Disable capstone test binaries (library unchanged)
+        run: |
+          cd renef-src
+          python3 - <<'EOF'
+          from pathlib import Path
+          mk = Path("Makefile")
+          text = mk.read_text()
+          old = "\t\t-DCMAKE_POSITION_INDEPENDENT_CODE=ON\n"
+          new = "\t\t-DCMAKE_POSITION_INDEPENDENT_CODE=ON \\\n\t\t-DCAPSTONE_BUILD_TESTS=OFF\n"
+          assert text.count(old) == 1, "capstone cmake line not found exactly once"
+          mk.write_text(text.replace(old, new))
+          EOF
+
+      - name: Build renef_server and libagent.so
+        run: |
+          cd renef-src
+          make NDK="$NDK" server payload
+          ls -la build/android
+
+      - name: Package
+        run: |
+          cd renef-src
+          mkdir stage
+          cp build/android/renef_server build/android/libagent.so stage/
+          cp LICENSE stage/LICENSE-renef.txt
+          tar czf renef-android-arm64.tar.gz -C stage renef_server libagent.so LICENSE-renef.txt
+          sha256sum renef-android-arm64.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: renef-android-arm64
+          path: |
+            renef-src/renef-android-arm64.tar.gz
+            renef-src/SHA256SUMS.txt
+          if-no-files-found: error
+
+  attach-binaries:
+    name: Attach binaries to the GitHub release
+    needs: [build-binaries, check-version]
+    # check-version is skipped on manual runs; still attach when a tag was given.
+    if: >-
+      !cancelled() && needs.build-binaries.result == 'success' &&
+      (needs.check-version.result == 'success' ||
+       (github.event_name == 'workflow_dispatch' && inputs.tag != ''))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: renef-android-arm64
+
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          fail_on_unmatched_files: true
+          files: |
+            renef-android-arm64.tar.gz
+            SHA256SUMS.txt
+
   pypi-publish:
     name: Build and publish to PyPI (trusted publishing)
+    needs: attach-binaries
+    if: github.event_name == 'push' && needs.attach-binaries.result == 'success'
     runs-on: ubuntu-latest
     # Matches the trusted publisher registered on PyPI (environment: pypi).
     environment: pypi
     permissions:
-      # Required for PyPI trusted publishing (OIDC).
-      id-token: write
+      id-token: write # PyPI trusted publishing (OIDC)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Build sdist and wheel
         run: uv build
 
       - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

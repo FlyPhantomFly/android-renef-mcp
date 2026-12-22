@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Offline tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Compile
+        run: uv run python -m compileall -q renef_mcp
+
+      - name: Unit tests
+        run: uv run python -m unittest discover -s tests -p "test_*.py" -v
+
+  package:
+    name: Build and inspect the package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Check contents
+        run: |
+          set -euo pipefail
+          wheel=$(ls dist/*.whl)
+          sdist=$(ls dist/*.tar.gz)
+          unzip -l "$wheel" | grep -q 'renef_mcp/docs/lua-api.md'
+          unzip -l "$wheel" | grep -q 'renef_mcp/BINARIES_PIN'
+          test "$(unzip -l "$wheel" | grep -c 'renef_mcp/scripts/.*\.lua')" -eq 19
+          if tar tzf "$sdist" | grep -E '/(\.opencode|\.claude|\.github|reports)/'; then
+            echo "sdist contains development-only files" >&2
+            exit 1
+          fi
+          tar tzf "$sdist" | grep -q '/tests/test_client.py'
