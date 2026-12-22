@@ -22,9 +22,11 @@ Renef runs Lua instead of JavaScript, the API is its own (`hook()`, `Module.*`, 
 
 There is another MCP server for Renef,
 [ahmeth4n/renef-mcp](https://github.com/ahmeth4n/renef-mcp). Since its 0.4.0
-release it also talks to `renef_server` over a direct framed TCP connection
-instead of scraping the `renef>` CLI prompt, so the two share the same wire
-protocol. The remaining differences are packaging and tool surface:
+release it also talks to `renef_server` over a direct TCP connection instead of
+scraping the `renef>` CLI prompt. The two speak to the same server, but not in
+the same mode: renef-mcp uses the framed requests (`@req`/`@done`) added in
+Renef 0.4.0, while this package still uses the original line mode with its own
+completion marker. The other differences are packaging and tool surface:
 
 | | android-renef-mcp (this package) | renef-mcp 0.4.0 |
 |---|---|---|
@@ -71,19 +73,23 @@ Renef examples (Apache-2.0), credited in their sections below.
 
 **Execution**
 
-- `renef_exec(lua)` — run Lua in the target and get back its `print()` output.
-  The workhorse, and multi-line Lua is fine
-- `renef_load_script(path)` — run a Lua file from the host machine
+- `renef_exec(lua, timeout)` — run Lua in the target and get back its `print()`
+  output. The workhorse, and multi-line Lua is fine. `timeout` (default 30s,
+  up to 600s) is how long to wait for the script to finish. Syntax errors come
+  back as errors with the parser's message
+- `renef_load_script(path, timeout)` — run a Lua file from the host machine
 
 **Memory**
 
-- `renef_mem_scan(pattern, module)` — scan for a hex pattern. Prefer `module="libfoo.so"`, which uses Lua `Memory.search` and takes spaces and `??` wildcards. Without a module it's the upstream full-process scan: compact hex only, and big processes can outrun the server's ~10s response cap
+- `renef_mem_scan(pattern, module, timeout)` — scan for a hex pattern. Prefer `module="libfoo.so"`, which uses Lua `Memory.search` and takes spaces and `??` wildcards. Without a module it's the upstream full-process scan: compact hex only, and a large app can take tens of seconds (`timeout` defaults to 60s, up to 120s)
 - `renef_mem_read(addr, size)` — hexdump, up to 4096 bytes
-- `renef_mem_read_value(addr, size, signed)` — integer read, 1/2/4/8 bytes
+- `renef_mem_read_value(addr, size, signed)` — integer read, 1/2/4/8 bytes,
+  unsigned unless `signed=true`
 - `renef_mem_read_string(addr, max_len)` — NUL-terminated C string
 - `renef_mem_write(addr, hex_bytes)` — write raw bytes
 - `renef_mem_write_value(addr, value, size)` — write an integer, verified by
-  reading it back
+  reading it back. Pass values above 2^53 as a string such as
+  `"0xffffffffffffffff"`
 - `renef_mem_patch(addr, hex_bytes)` — like `mem_write` but via `Memory.patch`,
   which handles `mprotect` itself, so read-only code pages are fair game
 
@@ -117,8 +123,10 @@ Renef examples (Apache-2.0), credited in their sections below.
 - `renef_list_hooks()` / `renef_unhook(hook_id | "all")` — native hooks only.
   Java hooks aren't in the upstream registry; they're cleared on the next
   attach/spawn (use `renef_java_method_info` to confirm one)
-- `renef_watch(seconds)` — capture hook/strace output for a window. Blocks the
-  session exclusively, capped at 60s, and shows nothing if the app does nothing
+- `renef_watch(seconds)` — capture hook/strace output for a window. Holds the
+  session (other session tools wait), capped at 60s, and shows nothing if the
+  app does nothing. Output from a hook your own script triggers comes back in
+  that `renef_exec` reply instead
 
 **Diagnostics**
 
@@ -139,7 +147,8 @@ Renef examples (Apache-2.0), credited in their sections below.
   `renef_technique("ssl_pinning", "flutter")`
 
 Resources: `renef://status` for live chain status, `renef://docs/lua-api` for the
-full Lua API reference (read from the Renef checkout). There's also a
+Lua API reference of the pinned Renef version. It ships with the package
+(`renef_mcp/docs/lua-api.md`), so no Renef checkout is needed. There's also a
 `renef_expert(task)` prompt that keeps agents from accidentally writing Frida
 code.
 
@@ -202,11 +211,35 @@ adb shell "su -c '/data/local/tmp/renef_server'"   # start the server (root)
 ```
 
 The server takes no arguments. Environment variables, should you need them:
-`RENEF_HOME` (Renef checkout, used for the Lua API docs resource; default
+`RENEF_SERIAL` (adb serial of the device to use; falls back to
+`ANDROID_SERIAL`), `RENEF_HOME` (Renef checkout, for local builds; default
 `~/github/renef`), `RENEF_BIN_DIR` (where `renef_server_deploy` finds the built
 binaries; default `<RENEF_HOME>/build/android`), `RENEF_HOST`/`RENEF_PORT`
 (server address, default `127.0.0.1:1907` over the adb forward) and `RENEF_ADB`
 (adb binary path).
+
+### More than one device
+
+With a second phone or an emulator attached, choose one with `RENEF_SERIAL`
+(or adb's own `ANDROID_SERIAL`) in the MCP client's environment:
+
+```bash
+claude mcp add renef -e RENEF_SERIAL=<serial> -- android-renef-mcp
+```
+
+Every adb call and the port forward then go to that device. Without it, the
+tools refuse to guess and say which devices are attached. If `tcp:1907` is
+already forwarded to something else, `renef_status` reports it instead of
+reusing it; remove that forward or set `RENEF_PORT` to a free port.
+
+### When a call fails
+
+- `exec timed out` means the script did not finish within `timeout`. It may
+  still be running in the target and is never sent twice. The next command
+  waits for it to finish first, and says so if the target is still busy.
+- If the server or the target goes away, the call says the connection was
+  lost and the session is closed; attach or spawn again. `renef_server_stop`
+  and `renef_server_restart` close the session themselves.
 
 A session then looks like this:
 
@@ -228,8 +261,8 @@ are eleven worked challenges in
 [`scripts/Frida_Labs_Examples`](scripts/Frida_Labs_Examples/). Each one is a
 Frida_Labs exercise translated to Renef Lua, with a step-by-step solution next
 to it. All eleven were verified twice on a rooted ARM64 device — Java hooks,
-native hooks, reflection, and one hand-patched ARM64 bridge when Renef had no
-direct API for the call.
+native hooks, reflection, and a direct native call through Renef's
+`NativeFunction`.
 
 ## Local development
 
@@ -237,15 +270,34 @@ A small Makefile wraps the usual loop (it is not the Renef build — device
 binaries are built in the renef checkout as shown above):
 
 ```
-make test          # 65 offline unit tests, no device needed
-make e2e           # 50-check suite on a connected device
+make test          # offline unit tests, no device needed
+make e2e           # device suite on a connected device
 make check         # compileall + unit tests
 make wheel         # sdist + wheel into dist/
 make lab N=0x4     # run one Frida_Labs verification live
 ```
 
-`tests/` and `reports/` are gitignored; on a fresh clone the test targets say
-so instead of failing.
+The offline unit tests are in `tests/` and run in CI on Python 3.10 to 3.14.
+The device suites (`test_e2e.py`, the Frida_Labs harness) and `reports/` are
+kept local and gitignored; on a fresh clone `make e2e` and `make lab` say so
+instead of failing. With several devices attached, export `RENEF_SERIAL` (or
+`ANDROID_SERIAL`) before `make e2e` or `make lab`.
+
+Releases: pushing a `v*` tag runs one workflow that tests, builds the device
+binaries from the pinned Renef commit, attaches them to the GitHub release,
+and only then publishes to PyPI.
+
+### Agent skills
+
+Project skills live in `.opencode/skills/` and are linked from `.claude/skills/`,
+so opencode and Claude Code read the same files. Edit the `.opencode` copy.
+
+| Skill | Use it for |
+|---|---|
+| `renef-instrumentation` | driving a target through the MCP tools |
+| `renef-upstream-sync` | moving to a newer Renef and preparing a release |
+| `android-renef-mcp-code-review` | reviewing changes to this repo |
+| `renef-protocol-audit` | auditing the wire protocol, session and deploy code |
 
 ## Planned integration
 

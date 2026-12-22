@@ -213,7 +213,7 @@ class SslPinningPlugin : FlutterPlugin, MethodCallHandler {
 
 ### 5.3 Flutter Bypass Techniques
 
-#### Method 1: Hook BoringSSL in libflutter.so (Frida / Renef + Native Hooking)
+#### Method 1: Hook BoringSSL in libflutter.so (Frida + Native Hooking)
 
 ```javascript
 // Universal Flutter SSL Bypass

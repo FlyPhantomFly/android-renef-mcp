@@ -36,31 +36,31 @@ public class RootDetector {
 }
 ```
 
-#### Frida / Renef Detection
+#### Frida Detection
 ```java
-public class Frida / RenefDetector {
+public class FridaDetector {
     
-    public static boolean isFrida / RenefPresent() {
-        // Check for Frida / Renef server port
+    public static boolean isFridaPresent() {
+        // Check for Frida server port
         if (isPortOpen(27042)) return true;
         if (isPortOpen(27043)) return true;
         
-        // Check for Frida / Renef libraries in memory
+        // Check for Frida libraries in memory
         try {
             BufferedReader reader = new BufferedReader(
                 new FileReader("/proc/self/maps")
             );
             String line;
             while ((line = reader.readLine()) != null) {
-                if (line.contains("Frida / Renef") || line.contains("gadget")) {
+                if (line.contains("Frida") || line.contains("gadget")) {
                     return true;
                 }
             }
         } catch (IOException e) {}
         
-        // Check for Frida / Renef named threads
+        // Check for Frida named threads
         for (Thread thread : Thread.getAllStackTraces().keySet()) {
-            if (thread.getName().contains("Frida / Renef") ||
+            if (thread.getName().contains("Frida") ||
                 thread.getName().contains("gum-js-loop")) {
                 return true;
             }
@@ -111,11 +111,11 @@ Java.perform(function() {
         return this.exec(cmd);
     };
     
-    // 2. Hide Frida / Renef
+    // 2. Hide Frida
     var Thread = Java.use('java.lang.Thread');
     Thread.getName.implementation = function() {
         var name = this.getName();
-        if (name.includes('Frida / Renef') || name.includes('gum')) {
+        if (name.includes('Frida') || name.includes('gum')) {
             return 'main'; // Return innocuous name
         }
         return name;

@@ -132,7 +132,7 @@ public class NativeSSLPinning
 
 ### 9.3 Unity Bypass Techniques
 
-#### Method 1: Hook CertificateHandler (Frida / Renef + IL2CPP)
+#### Method 1: Hook CertificateHandler (Frida + IL2CPP)
 
 ```javascript
 // For IL2CPP builds

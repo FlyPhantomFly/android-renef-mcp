@@ -241,7 +241,7 @@ android hooking search classes trust
 # Hook specific method
 android hooking watch class_method com.example.PinningManager.checkPin --dump-args
 
-# Generate Frida / Renef script
+# Generate Frida script
 android hooking generate simple com.example.PinningManager
 ```
 

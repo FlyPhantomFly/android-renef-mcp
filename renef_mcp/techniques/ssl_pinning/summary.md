@@ -15,9 +15,9 @@
 
 ### Tools Required
 
-1. **Renef** - Dynamic instrumentation
-2. **Frida / Renef** - Dynamic instrumentation
-3. **objection** - Frida / Renef-based automation
+1. **Renef** - Dynamic instrumentation (Lua)
+2. **Frida** - Dynamic instrumentation (JavaScript)
+3. **objection** - Frida-based automation
 4. **apktool** - APK decompilation
 5. **jadx** - Java decompilation
 6. **Ghidra/IDA** - Binary analysis (for native libs)
@@ -29,6 +29,6 @@
 2. Start with universal bypass, then move to specific
 3. Check for multiple layers of pinning
 4. Monitor logcat for clues about pinning implementation
-5. Use both runtime (Frida / Renef) and static (patching) approaches
+5. Use both runtime (Frida) and static (patching) approaches
 6. Keep bypass scripts updated for new library versions
 

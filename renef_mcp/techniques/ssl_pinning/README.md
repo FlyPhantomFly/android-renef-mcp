@@ -4,9 +4,6 @@ This directory contains modular SSL/TLS Certificate Pinning documentation organi
 
 ## 📁 File Structure
 
-### Original Complete Documentation
-- **`DOC.md`** (3200 lines) - Complete original documentation containing all platforms
-
 ### Common Sections (Shared Across All Platforms)
 These sections provide foundational knowledge applicable to all platforms:
 
@@ -16,7 +13,7 @@ These sections provide foundational knowledge applicable to all platforms:
 | `how_ssl_tls_works.md` | 65 | TLS handshake, certificate chain validation |
 | `certificate_pinning_fundamentals.md` | 50 | What gets pinned, extracting pin values |
 | `third_party_libraries.md` | 191 | OkHttp, Retrofit, Volley, etc. |
-| `advanced_bypass_techniques.md` | 309 | Frida / Renef scripts, hooking techniques |
+| `advanced_bypass_techniques.md` | 309 | Frida scripts (JavaScript), hooking techniques |
 | `detection_anti_tampering.md` | 158 | Root/jailbreak detection, anti-tampering |
 | `summary.md` | 33 | Summary and best practices |
 
@@ -137,7 +134,6 @@ To update documentation:
 
 ## 📝 Notes
 
-- Original `DOC.md` is preserved for reference
-- All 3200 lines are accounted for across the modular files
+- The modules were split from one 3200-line document, which is not shipped
 - No content was lost during the split
 - Files are named using snake_case for consistency

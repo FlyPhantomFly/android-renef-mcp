@@ -10,31 +10,42 @@ This skill checks the wire-level assumptions that were learned the hard way. Eve
 ## Trust model
 
 - Server is single-client. One TCP connection, one lock, one attached target.
-- The server has **no request IDs**. Responses are framed by a Lua marker we print ourselves, and stale bytes can be relayed by the *next* command.
-- The device agent is a native trampoline/hook engine. Hooking ultra-hot libc functions or flooding its output path can crash or wedge the target — that is a property of the agent, not our client.
+- Our client uses the server's **legacy line mode**, which has no request IDs. Responses are framed by a Lua marker we print ourselves, and stale bytes can be relayed by the *next* command.
+- Since 0.4.0 the server also accepts framed requests: `@req <id> <len>\n<payload>`, answered by output plus `\x1e@done <id>[ ev=<n>]\n` (upstream `src/librenef/include/renef/framing.h`). The client does not use them yet. Judge the marker, resync and quiet-period code as line-mode workarounds, not as server limits.
+- Since 0.4.0 hook and trace output travels on a separate event channel. The server buffers it, and only `events` and `watch` deliver it.
+- The device agent is a native trampoline/hook engine. 0.4.0 keeps the agent's own calls out of native hooks, but very hot functions still flood the output queue and slow the target.
 
 ## Checks
 
 ### Exec framing (`client.py`)
 
-1. Every exec is wrapped with a per-exec nonce marker; `_read_response` waits for that exact marker, not a quiet period (a 0.35s quiet window previously returned early and the retry executed scripts twice).
-2. Missing marker → explicit timeout `(True, message)`, **never** a retry; `_needs_resync = True`.
-3. Next agent command resyncs with a harmless wrapped no-op that drains late output. A stale listing/JSON must not appear in the user's next exec.
-4. `hooks()` retries *without* resyncing between attempts — the queued `Active hooks` listing surfaces on a later recv; resyncing discarded it. After final failure, flag a resync for the next command.
-5. `watch_collect()` drains the watch exit banner and stale `OK`/marker lines.
+1. `wrap_lua()` sends the user script as a quoted string to `load(..., "=script")` and `pcall`s the result, so compile errors are ordinary errors. The success marker and the error line both carry a per-exec nonce; `_read_until_marker` waits for that exact marker, then for the agent's `OK`/`ERROR` acknowledgement line.
+2. `exec --timeout <s> \n<wrapper>`: the server's silence limit matches the caller's timeout; the newline makes older servers see a Lua comment.
+3. Missing marker → explicit timeout `(True, message)`, **never** a retry; `_needs_resync = True`. A server failure line that ends the reply (`Failed to connect to agent`, ...) stops the wait early and closes the session.
+4. Next agent command resyncs with a wrapped no-op. If that no-op does not complete, the command is refused with "still busy" instead of being queued behind the old script.
+5. `_interpret_exec` returns everything before this exec's marker unchanged: output lines `OK` and `✗ Lua ...` are output. Only the nonce-bearing error line marks an error.
+6. `hooks()` is one request (0.4.0 frames the agent reply). `watch_collect()` keeps hook lines that are exactly `OK`; it drops the banner and completion markers only.
 
 ### Spawn gate / session (`client.py`, `session.py`)
 
-6. `spawn` sends `spawn <pkg> --pause`; the first exec auto-resumes via the server's `gated_pid` path; `renef_resume` resumes manually.
-7. Package validation happens **before** `_reset_client()`; a bad name must not close a healthy session.
-8. `--hook=` is dead upstream; `__hook_type__` is a doc-only global. PLT/GOT selection is the `caller` field. Never reintroduce a `hook_type` parameter.
+7. `spawn` sends `spawn <pkg> --pause`; the first exec auto-resumes via the server's `gated_pid` path; `renef_resume` resumes manually.
+8. Package validation happens **before** `_reset_client()`; a bad name must not close a healthy session.
+9. `--hook=` is dead upstream; `__hook_type__` is a doc-only global. PLT/GOT selection is the `caller` field. Never reintroduce a `hook_type` parameter.
 
 ### Memory scan / Lua (`client.py`, `lua.py`, `server.py`)
 
-9. Compact hex is normalized to spaced bytes (`7f454c46` → `7f 45 4c 46`); `'DEADBEEF'` must not become an ASCII string search.
-10. `??` wildcards accepted only with `module=` (Lua `Memory.search`); the upstream `ms` hex parser corrupts them.
-11. Full-process `ms` has a ~10s server cap; timeout gives an actionable error and sets the resync flag.
-12. All host-controlled strings are quoted with `lua.quote()`; CLI tokens (`sec`, `hookgen`) pass `_safe_token()`.
+10. Compact hex is normalized to spaced bytes (`7f454c46` → `7f 45 4c 46`); `'DEADBEEF'` must not become an ASCII string search.
+11. `??` wildcards accepted only with `module=` (Lua `Memory.search`); the upstream `ms` hex parser corrupts them.
+12. Full-process `ms`: 0.4.0 waits up to 120s of silence, so `memscan(timeout=)` is capped at `MAX_FULL_SCAN_TIMEOUT` (120). A timeout sets the resync flag and names our own limit.
+13. All host-controlled strings are quoted with `lua.quote()`; CLI tokens (`sec`, `hookgen`) pass `_safe_token()`.
+
+### Failure paths
+
+- A Lua compile error must come back as an error with the parser message, in well under a second.
+- EOF or a send failure raises `ConnectionLost` and closes the client (`pid = -1`), so `is_active()` turns false. `renef_server_stop`/`restart` call `MANAGER.disconnect()` after the kill.
+- There is one limit per exec (`total_cap`), passed to the server as `--timeout`. A silent script is not a timeout until that limit.
+- Integer helpers: Lua integers are signed 64-bit. Reads mask to the width; writes of values ≥ 2^63 send the signed literal; verification parses `VERIFY 0x...` and compares integers.
+- Tools run in worker threads (`tool()` in `server.py`). A check that a target exists and the work on it must be one locked step: `MANAGER.with_target()` / `MANAGER.exec()`, or hold `MANAGER.lock` across several calls (`renef_attach`, `renef_unhook`).
 
 ### Deploy (`server.py`)
 

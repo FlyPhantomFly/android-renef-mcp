@@ -155,7 +155,7 @@ public class NativePinningHandler
 
 ### 7.3 Xamarin Bypass Techniques
 
-#### Method 1: Hook Mono Runtime (Frida / Renef)
+#### Method 1: Hook Mono Runtime (Frida)
 
 ```javascript
 Java.perform(function() {

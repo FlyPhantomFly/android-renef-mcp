@@ -4,8 +4,9 @@
 - `renef_server` running on the device and `android-renef-mcp` registered in your MCP client.
 - The challenge APK installed (`~/github/Frida_Labs/Frida 0x5/Challenge 0x5.apk`).
 - Basic jadx/dex skills and small Lua snippets.
-- Important: this is Renef, not Frida. There is no `Java.perform`, no `Interceptor`,
-  and no `NativeFunction`. The scripts below use the Renef Lua API instead.
+- Important: this is Renef, not Frida. There is no `Java.perform` and no
+  `Interceptor.attach`. Renef 0.4.0 has its own `NativeFunction` and
+  `Interceptor.replace`/`revert`, with Lua signatures that differ from Frida's.
 
 ## Getting ready
 

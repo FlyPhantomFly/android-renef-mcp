@@ -103,7 +103,7 @@ window.plugins.sslCertificateChecker.check(
 
 ### 8.3 Cordova/Ionic Bypass Techniques
 
-#### Method 1: Hook Plugin Native Code (Frida / Renef)
+#### Method 1: Hook Plugin Native Code (Frida)
 
 ```javascript
 Java.perform(function() {

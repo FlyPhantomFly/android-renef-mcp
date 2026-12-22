@@ -3,16 +3,16 @@ name: android-renef-mcp-code-review
 description: Code review for android-renef-mcp changes. Use when the user asks for a code review, a review before merge/push, a review of the current diff or latest release, or a dated review summary. Inspects the working tree and recent commits, runs the standing checks and tests, records findings with file:line and severity, and writes reports/SUMMARY-YYYY-MM-DD.md with the run date in the filename and title. Read-only unless the user explicitly asks for fixes; commit or push only when explicitly instructed.
 ---
 
-# Android RE NEF MCP Code Review
+# android-renef-mcp code review
 
 A review is a judgment about whether the change is correct, safe, tested, and consistent with this repo — not a summary of the diff. The deliverable is a dated report under `reports/`, not a patch, unless the user explicitly asks you to fix what you find.
 
 ## Standing facts about this repo
 
-- stdio MCP server (`FastMCP("renef")`), 39 tools, one `renef_*` namespace.
+- stdio MCP server (`FastMCP("renef")`), 39 tools, one `renef_*` namespace. Tools are registered with `tool()`, which runs them in worker threads.
 - One single-client text-protocol connection to `renef_server` on the device (adb forward tcp:1907). The client holds the connection for the whole process; everything is serialized by `SessionManager`'s RLock.
 - Host-side code is stdlib + `mcp`; no runtime dependency on the device binaries. Binaries are optionally downloaded from this repo's release assets and SHA256-verified.
-- `tests/` and `reports/` are gitignored (local-only); the review skills are committed under `.opencode/skills/`. The published wheel contains only `renef_mcp/`.
+- Offline tests in `tests/` are tracked and run in CI (`.github/workflows/ci.yml`, Python 3.10–3.14). The device suites (`test_e2e.py`, Frida_Labs harness) and `reports/` are gitignored. Skills are committed under `.opencode/skills/`, with a relative symlink per skill in `.claude/skills/`. Edit the `.opencode` copy. The published wheel contains only `renef_mcp/`; the sdist include list is in `pyproject.toml`.
 - Python >= 3.10, venv at `.venv`. Use `.venv/bin/python` — a bare interpreter may lack `mcp`.
 
 ## Workflow
@@ -34,6 +34,12 @@ Record branch, HEAD, dirty/untracked files, and the exact diff reviewed. A revie
 .venv/bin/python -m unittest discover -s tests -v     # unit + fake-socket tests, no device
 .venv/bin/python tests/test_e2e.py                    # needs a device + renef_server; skip if absent
 ```
+
+Before the e2e run:
+
+- More than one adb device: `export RENEF_SERIAL=<serial>` (or `ANDROID_SERIAL`). Without it, adb-backed tools refuse with `more than one adb device is attached`. The suite's own `adb` helper calls also read `ANDROID_SERIAL`, so set that one too.
+- Launch the test app fresh (force-stop it, then start it). The suite attaches to a running process first, and attaching to a long-running instance has failed. One failed attach makes every later check fail too, so report it as one failure, not many.
+- Note whether `renef_server` was running, and leave it as you found it.
 
 If the `renef` MCP namespace is connected, call `renef_status` and `tools/list`; compare the tool count and each tool's input schema against `server.py`. If the device is unavailable, record that as a limitation — never report a skipped check as passed.
 

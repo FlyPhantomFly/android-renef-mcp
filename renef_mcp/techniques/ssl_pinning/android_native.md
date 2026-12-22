@@ -107,9 +107,9 @@ public class SecureConnection {
 
 #### Bypass Techniques for TrustManager
 
-**Method 1: Hook checkServerTrusted (Frida / Renef)**
+**Method 1: Hook checkServerTrusted (Frida)**
 ```javascript
-// Frida / Renef script to bypass TrustManager
+// Frida script to bypass TrustManager
 Java.perform(function() {
     // Hook X509TrustManager implementations
     var X509TrustManager = Java.use('javax.net.ssl.X509TrustManager');
@@ -138,7 +138,7 @@ Java.perform(function() {
 });
 ```
 
-**Method 2: Hook specific app's TrustManager (Frida / Renef)**
+**Method 2: Hook specific app's TrustManager (Frida)**
 ```javascript
 Java.perform(function() {
     // Find all classes implementing X509TrustManager
@@ -275,7 +275,7 @@ public void check(String hostname, List<Certificate> peerCertificates)
 
 #### Bypass Techniques for OkHttp
 
-**Method 1: Hook CertificatePinner.check (Frida / Renef)**
+**Method 1: Hook CertificatePinner.check (Frida)**
 ```javascript
 Java.perform(function() {
     var CertificatePinner = Java.use('okhttp3.CertificatePinner');
@@ -300,7 +300,7 @@ Java.perform(function() {
 });
 ```
 
-**Method 2: Hook CertificatePinner.Builder (Frida / Renef)**
+**Method 2: Hook CertificatePinner.Builder (Frida)**
 ```javascript
 Java.perform(function() {
     var CertificatePinner$Builder = Java.use('okhttp3.CertificatePinner$Builder');
@@ -430,7 +430,7 @@ Android's declarative XML-based pinning mechanism.
 </network-security-config>
 ```
 
-**Method 2: Hook NetworkSecurityTrustManager (Frida / Renef)**
+**Method 2: Hook NetworkSecurityTrustManager (Frida)**
 ```javascript
 Java.perform(function() {
     // Android 7.0+ NetworkSecurityConfig bypass
