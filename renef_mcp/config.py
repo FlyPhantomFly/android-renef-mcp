@@ -1,7 +1,8 @@
 """Path/env configuration for renef-mcp.
 
 Environment variables:
-    RENEF_HOME   Renef repo root (default: ~/github/renef)
+    RENEF_SERIAL adb serial of the device to use (falls back to ANDROID_SERIAL)
+    RENEF_HOME   Renef repo root, for local builds (default: ~/github/renef)
     RENEF_HOST   renef_server host (default: 127.0.0.1, via adb forward)
     RENEF_PORT   renef_server TCP port (default: 1907)
     RENEF_ADB    adb binary path (default: "adb")
@@ -19,31 +20,21 @@ FORWARD_REMOTE = "localabstract:com.android.internal.os.RuntimeInit"
 
 
 def renef_home() -> Path:
-    """Renef repo root containing build/librenef.so, bindings/python and RENEF_AI_PROMPT.md."""
+    """Renef repo root; device binaries are built into its build/android directory."""
     env = os.environ.get("RENEF_HOME", "").strip()
     if env:
         return Path(env).expanduser().resolve()
     return (Path.home() / "github" / "renef").resolve()
 
 
-def binding_python_dir() -> Path:
-    return renef_home() / "bindings" / "python"
-
-
-def binding_core_py() -> Path:
-    return binding_python_dir() / "renef" / "core.py"
-
-
-def native_lib_path() -> Path:
-    return renef_home() / "build" / "librenef.so"
-
-
-def lua_api_doc_path() -> Path:
-    return renef_home() / "RENEF_AI_PROMPT.md"
-
-
 def adb_binary() -> str:
     return os.environ.get("RENEF_ADB", "adb").strip() or "adb"
+
+
+def serial() -> str:
+    """Configured adb serial, or "" when none was chosen."""
+    return (os.environ.get("RENEF_SERIAL", "").strip()
+            or os.environ.get("ANDROID_SERIAL", "").strip())
 
 
 def host() -> str:

@@ -25,3 +25,22 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["renef_mcp"]
+
+# The source archive carries the package, its offline tests and the docs a
+# packager needs; agent skills, workflows and local reports stay out.
+[tool.hatch.build.targets.sdist]
+include = [
+    "renef_mcp/",
+    "tests/helpers.py",
+    "tests/test_*.py",
+    "scripts/",
+    "README.md",
+    "LICENSE",
+    "Makefile",
+    "pyproject.toml",
+    "uv.lock",
+]
+exclude = [
+    "tests/test_e2e.py",
+    "tests/test_frida_labs.py",
+]

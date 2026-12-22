@@ -3,15 +3,21 @@
 renef-mcp keeps a single TCP connection to renef_server (the device server is
 single-client) and at most one attached target. All access is serialized with
 an RLock. The connection is lazily (re)established, so server-level commands
-(ping/resume) work without a target too.
+(ping/resume) work without a target too.  Tools run in worker threads, so a
+check that a target exists and the work on it must happen under one lock:
+use with_target() / exec(), or hold ``lock`` across several calls.
 """
 
 from __future__ import annotations
 
 import threading
-from typing import Callable, Optional
+from contextlib import contextmanager
+from typing import Callable, Iterator, Optional, TypeVar
 
 from renef_mcp.client import RenefClient, RenefError, validate_package
+
+
+T = TypeVar("T")
 
 
 class NoSessionError(RuntimeError):
@@ -38,6 +44,20 @@ class SessionManager:
 
     def is_active(self) -> bool:
         return bool(self._client and self._client.connected() and self._client.pid > 0)
+
+    def connected(self) -> bool:
+        """True while this process holds the server's one connection."""
+        return bool(self._client and self._client.connected())
+
+    @contextmanager
+    def try_lock(self, seconds: float) -> Iterator[bool]:
+        """Wait up to *seconds* for the lock; yields whether it was acquired."""
+        acquired = self._lock.acquire(timeout=seconds)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                self._lock.release()
 
     def client(self) -> RenefClient:
         """Get the (lazily connected) client. Callers must hold the lock."""
@@ -105,12 +125,12 @@ class SessionManager:
         with self._lock:
             return self.require_target().exec(lua, total_cap=total_cap)
 
-    def call(self, fn: Callable[[RenefClient], object]) -> object:
+    def call(self, fn: Callable[[RenefClient], T]) -> T:
         """Run fn(client) under the lock (client may or may not have a target)."""
         with self._lock:
             return fn(self.client())
 
-    def with_target(self, fn: Callable[[RenefClient], object]) -> object:
+    def with_target(self, fn: Callable[[RenefClient], T]) -> T:
         """Run fn(client) under the lock; requires an attached target."""
         with self._lock:
             return fn(self.require_target())

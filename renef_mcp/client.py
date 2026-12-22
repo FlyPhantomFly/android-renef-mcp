@@ -4,22 +4,29 @@ Protocol notes (learned from renef server sources):
 - The device server is single-client: one connection handles all commands.
 - Commands are text lines; multi-line payloads (Lua scripts) are fine when sent
   as one write ending in a single trailing "\\n".
-- `exec <lua>` responses are: Lua print output ... then "✓ Lua executed" (the
-  marker the server relay greps for) and finally "OK".  We wrap user Lua with a
-  per-exec nonce so the client can wait for *our* completion marker instead of
-  guessing from a quiet period.  A quiet-period guess caused scripts with a
-  >0.35s silent gap to be returned early, retried and executed twice.
+- `exec` runs a generated wrapper, not the user's text: the user script is sent
+  as a quoted string and compiled with ``load()``, so a syntax error is caught
+  and reported like any other Lua error.  The wrapper prints a completion
+  marker carrying a per-exec nonce; the agent then adds its own "OK" line.
+  Everything before the marker is script output and is returned unchanged.
+- ``send()`` writes to the socket directly while ``print()`` is queued, so an
+  event line may arrive ahead of earlier prints.  Never discard "early" text.
+- `exec --timeout <s>` sets how long the server waits for a silent script.  The
+  newline after the flag keeps servers older than 0.4.0 working: they see a Lua
+  comment line.
 - If the completion marker never arrives, the client returns an explicit
   timeout and does NOT retry the script (retrying is unsafe for non-idempotent
   instrumentation).  The next agent command performs a no-op resync to discard
-  any late output.
-- `ms` responses end after the JSON result, but the upstream server caps its
-  wait at 10s.  A full-process scan can exceed that; the late JSON then poisons
-  the next command unless it is drained.  We set a resync flag on timeout.
+  any late output, and refuses to run while the target is still busy.
+- End of stream or a socket error means the server is gone.  That raises
+  ConnectionLost and closes the client, so the session stops being "active".
+- `hooks`, `unhook` and `ms` replies are complete when the server writes them
+  (Renef 0.4.0 frames its agent requests).  `ms` waits up to 120s of silence.
 """
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import socket
@@ -33,14 +40,20 @@ from renef_mcp.lua import normalize_hex_pattern, quote
 MARK_OK = "✓ Lua executed"       # early-exit success marker
 MARK_ERR_PREFIX = "✗ Lua"        # early-exit error marker
 
-_EXEC_WRAPPER_HEAD = "local __renef_ok, __renef_err = pcall(function()\n"
-_EXEC_WRAPPER_TAIL_TMPL = (
-    "\nend)\n"
-    'if not __renef_ok then print("' + MARK_ERR_PREFIX + ' error: " .. tostring(__renef_err)) end\n'
-    'print("' + MARK_OK + ' [{nonce}]")\n'
+# Lines the agent or server adds after the wrapper has finished.
+_ACK_LINES = ("OK", "ERROR: Lua execution failed")
+
+# Replies that mean the wrapper will never print its marker.
+_SERVER_FAILURE_RE = re.compile(
+    r"^ERROR: (?:No target PID set|Failed to connect to agent|"
+    r"Failed to send command to agent|Lua engine not initialized|"
+    r"Lua execution failed|exec got no completion from target)"
 )
 
-FIRST_LINE_TERMINATORS = ("OK", "FAIL", "ERROR")
+# The upstream server gives up on `ms` after 120s without output.
+MAX_TIMEOUT = 600.0
+MAX_FULL_SCAN_TIMEOUT = 120.0
+
 _PACKAGE_RE = re.compile(r"^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+$")
 
 
@@ -62,6 +75,18 @@ def validate_package(package: str) -> str:
 
 class RenefError(RuntimeError):
     pass
+
+
+class ConnectionLost(RenefError):
+    """The TCP connection to renef_server is gone; the session is closed."""
+
+
+def clamp_timeout(seconds: float, upper: float = MAX_TIMEOUT) -> float:
+    """Limit a caller-supplied timeout to 1..upper seconds."""
+    value = float(seconds)
+    if value != value:  # NaN
+        raise ValueError("timeout must be a number of seconds")
+    return max(1.0, min(value, upper))
 
 
 class RenefClient:
@@ -109,87 +134,99 @@ class RenefClient:
 
     # -- low-level read ------------------------------------------------------
 
+    def _lost(self, why: str) -> ConnectionLost:
+        """Close this client and build the error to raise."""
+        self.close()
+        return ConnectionLost(
+            f"connection to renef_server lost ({why}). The session is closed. "
+            "Check renef_status, then attach or spawn again."
+        )
+
+    def _recv(self) -> Optional[bytes]:
+        """One read. None means nothing arrived; raises ConnectionLost on EOF."""
+        assert self._sock is not None
+        try:
+            data = self._sock.recv(65536)
+        except socket.timeout:
+            return None
+        except OSError as e:
+            raise self._lost(str(e)) from e
+        if not data:
+            raise self._lost("the server closed the connection")
+        return data
+
     def _read_response(
         self,
         quiet_seconds: float = 0.3,
         total_cap: float = 30.0,
         first_line_fast: bool = False,
-        end_marker: Optional[str] = None,
-        stall_seconds: Optional[float] = None,
     ) -> str:
-        """Read until completion marker / quiet-period / cap. Returns text.
-
-        When ``end_marker`` is set, the loop waits for that exact marker (not a
-        quiet gap), up to ``total_cap``.  ``stall_seconds`` aborts early when no
-        data at all has arrived for that long, so a wedged agent does not burn
-        the full deadline.  After the marker arrives we keep draining briefly
-        for the agent's trailing "OK" line.
-        """
-        assert self._sock is not None
-        sock = self._sock
-        sock.settimeout(0.1)
-        chunks: list[bytes] = []
-        start = time.time()
-        last_activity = start
-        marker_seen_at: Optional[float] = None
-        quiet_since: Optional[float] = None
-        first_line_done = False
-
+        """Read a reply that has no end marker: until it goes quiet, or the cap."""
+        buf = bytearray()
+        start = last_activity = time.monotonic()
         while True:
-            now = time.time()
+            now = time.monotonic()
             if now - start > total_cap:
                 break
-
-            text_so_far = b"".join(chunks).decode(errors="replace")
-
-            if end_marker is not None:
-                if end_marker in text_so_far:
-                    if marker_seen_at is None:
-                        marker_seen_at = now
-                    if now - marker_seen_at >= 0.3:
-                        break
-                elif now - last_activity >= (stall_seconds if stall_seconds is not None else total_cap):
-                    break
-            else:
-                if quiet_since is not None and now - quiet_since >= quiet_seconds:
-                    break
-                if marker_seen_at is not None and now - marker_seen_at >= 0.3:
-                    break
-
-            try:
-                data = sock.recv(65536)
-            except socket.timeout:
-                if chunks and quiet_since is None:
-                    quiet_since = now
-                if not end_marker and not first_line_done and first_line_fast and chunks:
-                    if self._has_first_line_terminator(text_so_far):
-                        break
+            if buf and now - last_activity >= quiet_seconds:
+                break
+            data = self._recv()
+            if data is None:
                 continue
-            except OSError:
-                break
-
-            if not data:
-                break
-
-            chunks.append(data)
-            last_activity = time.time()
-            quiet_since = None
-            text_so_far = b"".join(chunks).decode(errors="replace")
-
-            if not first_line_done:
-                first_line_done = "\n" in text_so_far
-                if first_line_fast and self._has_first_line_terminator(text_so_far):
-                    # terminator line fully received?
-                    if "\n" in text_so_far:
-                        break
-
-            if end_marker is None and marker_seen_at is None and (
-                MARK_OK in text_so_far or MARK_ERR_PREFIX in text_so_far
+            buf += data
+            last_activity = time.monotonic()
+            if first_line_fast and b"\n" in buf and self._has_first_line_terminator(
+                buf.decode(errors="replace")
             ):
-                # Marker seen on a legacy (non-exec) read: drain trailing ack.
-                marker_seen_at = time.time()
+                break
+        return buf.decode(errors="replace")
 
-        return b"".join(chunks).decode(errors="replace")
+    def _read_until_marker(self, nonce: str, total_cap: float,
+                           stop_on_failure: bool = True) -> tuple[str, bool]:
+        """Read an exec reply. Returns (text, marker_seen).
+
+        After the marker, reading continues to the agent's acknowledgement line
+        so that it cannot turn up in front of the next reply.  With
+        ``stop_on_failure`` a server-side failure line that ends the reply
+        stops the wait: no marker can follow it.
+        """
+        marker = f"{MARK_OK} [{nonce}]\n".encode()
+        buf = bytearray()
+        start = last_activity = time.monotonic()
+        marker_end = -1
+        marker_at = 0.0
+        while True:
+            now = time.monotonic()
+            if marker_end >= 0:
+                tail = buf[marker_end:].decode(errors="replace")
+                acked = any(ln in _ACK_LINES for ln in tail.splitlines()) and tail.endswith("\n")
+                if acked:
+                    break
+                if now - marker_at >= 2.5:
+                    # A late acknowledgement would be read as the next reply.
+                    self._needs_resync = True
+                    break
+            elif now - start > total_cap:
+                break
+            elif (stop_on_failure and buf and now - last_activity >= 0.5
+                  and _SERVER_FAILURE_RE.match(self._last_line(buf))):
+                break
+            data = self._recv()
+            if data is None:
+                continue
+            search_from = max(0, len(buf) - len(marker))
+            buf += data
+            last_activity = time.monotonic()
+            if marker_end < 0:
+                at = buf.find(marker, search_from)
+                if at >= 0:
+                    marker_end = at + len(marker)
+                    marker_at = last_activity
+        return buf.decode(errors="replace"), marker_end >= 0
+
+    @staticmethod
+    def _last_line(buf: bytearray) -> str:
+        return bytes(buf[-4096:]).decode(errors="replace").rstrip("\n").rsplit("\n", 1)[-1]
 
     @staticmethod
     def _has_first_line_terminator(text: str) -> bool:
@@ -202,12 +239,15 @@ class RenefClient:
     def _send(self, cmd: str) -> None:
         self.connect()
         assert self._sock is not None
-        payload = cmd.rstrip("\n").encode() + b"\n"
-        self._sock.sendall(payload)
-
-    def _raw_command(self, cmd: str, **read_kwargs) -> str:
-        self._send(cmd)
-        return self._read_response(**read_kwargs)
+        payload = cmd.rstrip("\n").encode(errors="replace") + b"\n"
+        try:
+            # connect() leaves a 5s timeout and reads use 0.1s; a large script
+            # over adb needs longer than either.
+            self._sock.settimeout(30.0)
+            self._sock.sendall(payload)
+            self._sock.settimeout(0.1)
+        except OSError as e:
+            raise self._lost(str(e)) from e
 
     def _resync_agent(self, total_cap: float = 15.0) -> None:
         """Consume late/stale agent output with a harmless wrapped no-op exec."""
@@ -215,17 +255,15 @@ class RenefClient:
             self._needs_resync = False
             return
         nonce = os.urandom(4).hex()
-        try:
-            raw = self._raw_command(
-                "exec " + self.wrap_lua("", nonce),
-                end_marker=f"[{nonce}]",
-                stall_seconds=5.0,
-                total_cap=total_cap,
+        self._needs_resync = False
+        self._send(self._exec_command("", nonce, total_cap))
+        _, seen = self._read_until_marker(nonce, total_cap, stop_on_failure=False)
+        if not seen:
+            self._needs_resync = True
+            raise RenefError(
+                "the target is still busy with an earlier command, so this one was "
+                "not sent. Try again later, or use renef_disconnect and attach again."
             )
-            self._needs_resync = f"[{nonce}]" not in raw
-        except (RenefError, OSError):
-            # Do not let a failed resync turn every later command into a wait.
-            self._needs_resync = False
 
     def _command(
         self,
@@ -233,20 +271,16 @@ class RenefClient:
         quiet_seconds: float = 0.3,
         total_cap: float = 30.0,
         first_line_fast: bool = False,
-        end_marker: Optional[str] = None,
-        stall_seconds: Optional[float] = None,
         resync: bool = False,
     ) -> str:
         self.connect()
         if resync and self._needs_resync:
             self._resync_agent()
-        return self._raw_command(
-            cmd,
+        self._send(cmd)
+        return self._read_response(
             quiet_seconds=quiet_seconds,
             total_cap=total_cap,
             first_line_fast=first_line_fast,
-            end_marker=end_marker,
-            stall_seconds=stall_seconds,
         )
 
     # -- server-level commands ----------------------------------------------
@@ -311,65 +345,77 @@ class RenefClient:
 
     @staticmethod
     def wrap_lua(user_lua: str, nonce: str = "") -> str:
-        """Wrap user Lua so execution errors surface and the relay marker prints.
+        """Build the Lua that compiles and runs *user_lua* and marks its end.
 
-        The marker carries a per-exec nonce: a stale marker from a previous exec
-        will not match the current wait, so it cannot be mistaken for this
-        command's completion.
+        The script travels as a string literal, so text that does not compile
+        cannot break the wrapper, and line numbers in errors match the script.
+        The nonce keeps an old marker, or a script that prints one, from being
+        taken for this command's completion or failure.
         """
-        tail = _EXEC_WRAPPER_TAIL_TMPL.format(nonce=nonce)
-        return _EXEC_WRAPPER_HEAD + user_lua + tail
+        return (
+            f"local f, e = load({quote(user_lua)}, \"=script\"); local ok = false; "
+            "if f then ok, e = pcall(f) end; "
+            f'if not ok then print("{MARK_ERR_PREFIX} error [{nonce}] " .. tostring(e)) end; '
+            f'print("{MARK_OK} [{nonce}]")'
+        )
+
+    @classmethod
+    def _exec_command(cls, user_lua: str, nonce: str, timeout: float) -> str:
+        return f"exec --timeout {math.ceil(timeout)} \n" + cls.wrap_lua(user_lua, nonce)
 
     def exec(self, user_lua: str, total_cap: float = 30.0) -> tuple[bool, str]:
-        """Run Lua in the target. Returns (is_error, cleaned_text).
+        """Run Lua in the target. Returns (is_error, text).
 
-        Waits for this exec's nonce-bearing completion marker.  On timeout it
-        returns an explicit error and deliberately does NOT re-send the script:
-        a blind retry executed non-idempotent hooks twice.  The next command
-        resyncs the agent stream so late output cannot poison it.
+        Waits up to ``total_cap`` seconds for this exec's completion marker.  On
+        timeout it returns an explicit error and deliberately does NOT re-send
+        the script: a blind retry executed non-idempotent hooks twice.  The next
+        command resyncs the agent stream so late output cannot poison it.
         """
+        self.connect()
+        if self._needs_resync:
+            self._resync_agent()
         nonce = os.urandom(4).hex()
-        marker = f"[{nonce}]"
-        raw = self._command(
-            "exec " + self.wrap_lua(user_lua, nonce),
-            end_marker=marker,
-            stall_seconds=6.0,
-            total_cap=total_cap,
-            resync=True,
-        )
-        if marker not in raw:
-            self._needs_resync = True
-            _, partial = self._interpret_exec(raw, nonce)
-            detail = (
-                "exec timed out: completion marker not seen "
-                f"(overall limit {total_cap:g}s, ~6s silence limit). "
-                "The script may still be running; it was not retried to avoid "
-                "duplicate execution."
+        self._send(self._exec_command(user_lua, nonce, total_cap))
+        raw, seen = self._read_until_marker(nonce, total_cap)
+        if seen:
+            return self._interpret_exec(raw, nonce)
+
+        text = raw.strip("\n")
+        failure = text.rsplit("\n", 1)[-1]
+        if _SERVER_FAILURE_RE.match(failure) and "without output" not in failure:
+            if "still busy" in failure:
+                self._needs_resync = True
+                return True, text
+            if "Lua execution failed" in failure:
+                return True, text
+            # No agent behind this session any more (the target died, or the
+            # server was restarted underneath it).
+            self.close()
+            return True, text + (
+                "\nThe target process or its agent is gone. The session is closed; "
+                "attach or spawn again."
             )
-            if partial.strip():
-                detail += "\npartial output:\n" + partial
-            return True, detail
-        self._needs_resync = False
-        return self._interpret_exec(raw, nonce)
+        if _SERVER_FAILURE_RE.match(failure):
+            text = text[: -len(failure)].rstrip("\n")  # the server's own timeout notice
+        self._needs_resync = True
+        detail = (
+            f"exec timed out: no completion after {total_cap:g}s. The script may still "
+            "be running; it was not retried to avoid duplicate execution. Pass a "
+            "larger timeout for slow scripts."
+        )
+        if text:
+            detail += "\npartial output:\n" + text
+        return True, detail
 
     @staticmethod
-    def _interpret_exec(raw: str, nonce: str = "") -> tuple[bool, str]:
-        lines = raw.splitlines()
-        cleaned = []
-        is_error = MARK_ERR_PREFIX in raw or "ERROR: Lua execution failed" in raw
-        for ln in lines:
-            s = ln.strip()
-            if s == "OK" or s.startswith(MARK_OK):
-                # completion marker (this exec's or stale) and agent ack
-                continue
-            if s.startswith(MARK_ERR_PREFIX):
-                is_error = True
-                # keep the error detail, drop the marker token itself
-                cleaned.append(s[len(MARK_ERR_PREFIX) + 1:] if len(s) > len(MARK_ERR_PREFIX) else s)
-                continue
-            cleaned.append(ln)
-        text = "\n".join(cleaned).strip("\n")
-        return is_error, text
+    def _interpret_exec(raw: str, nonce: str) -> tuple[bool, str]:
+        """Split a complete reply into (is_error, script output)."""
+        body = raw.split(f"{MARK_OK} [{nonce}]\n", 1)[0]
+        err_token = f"{MARK_ERR_PREFIX} error [{nonce}] "
+        is_error = err_token in body
+        # print() ends every line, so only one newline is ours to remove.
+        text = body.replace(err_token, "error: ", 1)
+        return is_error, text[:-1] if text.endswith("\n") else text
 
     def load_script(self, path: str, total_cap: float = 60.0) -> tuple[bool, str]:
         """Read a Lua file on this machine and run it in the target.
@@ -389,13 +435,12 @@ class RenefClient:
 
     # -- memory / hooks --------------------------------------------------------
 
-    def memscan(self, pattern: str, module: str = "") -> str:
+    def memscan(self, pattern: str, module: str = "", timeout: float = 60.0) -> str:
         """Scan process memory for a hex pattern.
 
         With ``module`` this uses Lua ``Memory.search`` (wildcards + spaces
         supported).  Without it, the upstream ``ms`` command is used; that path
-        only accepts compact hex, has a hard ~10s wait, and is therefore not
-        suitable for large/full scans.
+        only accepts compact hex, and scanning a large process takes a while.
         """
         module = module.strip()
         if module:
@@ -410,13 +455,13 @@ class RenefClient:
                 "print('    Hex:   ' .. tostring(x.hex)); "
                 "print('    ASCII: ' .. tostring(x.ascii)) end end"
             )
-            is_err, text = self.exec(lua, total_cap=45.0)
+            is_err, text = self.exec(lua, total_cap=timeout)
             if is_err:
                 raise RenefError(f"module-scoped scan failed: {text}")
             return text
 
         compact = normalize_hex_pattern(pattern, wildcards=False).replace(" ", "")
-        raw = self._command("ms " + compact, quiet_seconds=0.5, total_cap=12.0,
+        raw = self._command("ms " + compact, quiet_seconds=0.5, total_cap=timeout,
                             resync=True)
         text = raw.strip()
         clean = text.lstrip().lower()
@@ -428,41 +473,28 @@ class RenefClient:
                     or (clean.startswith("found ")
                         and "match(es):" in clean
                         and text.rstrip().endswith(("-" * 60))))
-        if not text or "No response from agent" in text or not complete:
+        if not complete:
             self._needs_resync = True
-        if not text or "No response from agent" in text:
+        if not text:
             raise RenefError(
-                "full-process scan exceeded the upstream server's ~10s response cap. "
-                "The scan may still be running; its late output will be discarded on "
-                "the next command. Re-run with module='libfoo.so' for a reliable "
-                "module-scoped scan (supports spaces and ?? wildcards)."
+                f"the full-process scan did not finish within {timeout:g}s. It may still "
+                "be running; its late output will be discarded. Pass a larger timeout "
+                f"(up to {MAX_FULL_SCAN_TIMEOUT:g}), or module='libfoo.so' to scan one "
+                "library (supports spaces and ?? wildcards)."
+            )
+        if "No response from agent" in text:
+            raise RenefError(
+                "the agent did not answer the scan: the target died, or it was silent "
+                "for longer than the server waits (120s). Check that the app is still "
+                "running, and use module='libfoo.so' to scan one library."
             )
         if clean.startswith("error") or "error parsing" in clean:
             raise RenefError(f"memscan failed: {text}")
         return text
 
     def hooks(self) -> str:
-        # Upstream `hooks` performs a single recv(). If a hook fires at the same
-        # moment, that print is returned instead of the listing while the real
-        # listing stays queued in the agent socket. Just send `hooks` again:
-        # the queued listing surfaces on a later attempt. Resyncing between
-        # attempts would DISCARD the queued listing, so only resync when a
-        # previous timeout already flagged stale data.
-        raw = ""
-        for attempt in range(6):
-            raw = self._command("hooks", quiet_seconds=0.6, total_cap=15.0,
-                                first_line_fast=False, resync=(attempt == 0))
-            idx = raw.find("Active hooks")
-            if idx >= 0:
-                return raw[idx:].strip()
-            if raw.lstrip().upper().startswith("ERROR"):
-                return raw.strip()
-            if attempt < 5:
-                time.sleep(0.3)
-        # give up: queue drain on the next command so stale listings cannot
-        # poison it
-        self._needs_resync = True
-        return raw.strip()
+        return self._command("hooks", quiet_seconds=0.6, total_cap=15.0,
+                             resync=True).strip()
 
     def unhook(self, hook_id) -> str:
         return self._command(f"unhook {hook_id}", quiet_seconds=0.4, total_cap=15.0,
@@ -507,54 +539,38 @@ class RenefClient:
         self.connect()
         if self._needs_resync:
             self._resync_agent()
-        assert self._sock is not None
-        sock = self._sock
-        sock.settimeout(0.1)
-        sock.sendall(b"watch\n")
+        self._send("watch")
         collected: list[bytes] = []
-        deadline = time.time() + max(0.5, seconds)
+        deadline = time.monotonic() + max(0.5, seconds)
         # read stream; hook output arrives while we hold the window open
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             try:
-                data = sock.recv(65536)
-                if not data:
-                    break
-                collected.append(data)
-                if on_chunk:
-                    on_chunk(data)
-            except socket.timeout:
+                data = self._recv()
+            except ConnectionLost as e:
+                got = b"".join(collected).decode(errors="replace").strip()
+                raise ConnectionLost(
+                    str(e) + (f"\noutput before that:\n{got}" if got else "")) from e
+            if data is None:
                 continue
-            except OSError:
-                break
-        # exit watch: any byte makes the server exit watch mode
-        try:
-            sock.sendall(b"\n")
-        except OSError:
-            pass
-        # drain the watch-exit + bare-command response (discarded)
-        drain_deadline = time.time() + 2.0
-        quiet_since: Optional[float] = None
-        while time.time() < drain_deadline:
-            try:
-                data = sock.recv(65536)
-                if not data:
-                    break
-                quiet_since = None
-            except socket.timeout:
-                if quiet_since is None:
-                    quiet_since = time.time()
-                elif time.time() - quiet_since >= 0.4:
-                    break
-            except OSError:
-                break
+            collected.append(data)
+            if on_chunk:
+                on_chunk(data)
+        # Any byte makes the server leave watch mode.  Lines that arrive while
+        # it does are hook output too.
+        self._send("")
+        drain_deadline = time.monotonic() + 2.0
+        last_activity = time.monotonic()
+        while time.monotonic() < drain_deadline and time.monotonic() - last_activity < 0.4:
+            data = self._recv()
+            if data is not None:
+                collected.append(data)
+                last_activity = time.monotonic()
         text = b"".join(collected).decode(errors="replace")
-        # Filter: the watch banner, and stale exec-leftover lines (bare "OK" or
-        # "✓ Lua executed" lines forwarded from the agent socket buffer by the
-        # server's watch-mode initial drain).
+        # Drop the watch banner, and completion markers that a server without an
+        # event channel forwards from the agent socket.
         return "\n".join(
             ln for ln in text.splitlines()
-            if ln.strip() and ln.strip() != "OK"
-            and "✓ Lua executed" not in ln
+            if ln.strip() and not ln.startswith(MARK_OK)
             and not ln.startswith("Watching hook output")
         ).strip("\n")
 

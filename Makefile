@@ -6,8 +6,8 @@ VENV := .venv/bin/python
 help:
 	@echo "android-renef-mcp — local development targets"
 	@echo "  sync   install dependencies with uv"
-	@echo "  test   offline unit tests (tests/ is gitignored; needs a local checkout)"
-	@echo "  e2e    50-check device suite (needs adb + renef_server)"
+	@echo "  test   offline unit tests (no device needed)"
+	@echo "  e2e    device suite (needs adb + renef_server)"
 	@echo "  check  compileall + unit tests"
 	@echo "  wheel  build the sdist and wheel into dist/"
 	@echo "  lab    run one Frida_Labs verification: make lab N=0x4"
@@ -17,11 +17,10 @@ sync:
 	uv sync
 
 test: sync
-	@if [ ! -d tests ]; then echo "no local tests/ (gitignored) - nothing to run"; exit 0; fi
 	@$(VENV) -m unittest discover -s tests -p "test_*.py"
 
 e2e: sync
-	@if [ ! -f tests/test_e2e.py ]; then echo "no local tests/test_e2e.py (gitignored) - nothing to run"; exit 0; fi
+	@if [ ! -f tests/test_e2e.py ]; then echo "no local tests/test_e2e.py (device suite, gitignored) - nothing to run"; exit 0; fi
 	@adb devices | grep -q "device$$" || { echo "no adb device connected"; exit 1; }
 	@$(VENV) tests/test_e2e.py
 

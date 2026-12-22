@@ -4,24 +4,28 @@ Architecture notes (important for maintenance):
 - renef_server on the device is a SINGLE-CLIENT TCP server. renef-mcp keeps one
   TCP connection for everything (status commands and the instrumented session)
   and at most one attached target, all serialized by a lock.
-- `exec` responses: the server relay only exits early on a "✓ Lua executed"/
-  "✗ Lua" marker, otherwise it lingers ~5s. renef_mcp.client.wrap_lua() makes
-  every exec print the marker itself, so execs return promptly and reliably.
+- Tools are plain functions that block on adb and sockets. `tool()` below runs
+  each one in a worker thread so the event loop keeps answering pings,
+  cancellation and status while a watch or scan is running.
+- `exec` replies end at a completion marker the client adds; see client.py.
 - Module helpers are implemented over exec with correct Lua (the upstream C
   binding's Module.list wrapper is broken: it ipairs-iterates a string).
 """
 
+import functools
 import os
 import re
 import time
 from pathlib import Path
+from typing import Union
 
+import anyio.to_thread
 from mcp.server.fastmcp import FastMCP
 
 from renef_mcp import adb, config
 from renef_mcp import scripts as renef_scripts
 from renef_mcp import techniques as technique_docs
-from renef_mcp.client import RenefError
+from renef_mcp.client import MAX_FULL_SCAN_TIMEOUT, RenefError, clamp_timeout
 from renef_mcp.lua import normalize_hex_pattern, quote
 from renef_mcp.session import MANAGER, NoSessionError
 
@@ -31,16 +35,36 @@ mcp = FastMCP(
         "Renef MCP: dynamic instrumentation for Android ARM64 (Frida-like, Lua scripting).\n"
         "Workflow: renef_status -> renef_attach(pid) or renef_spawn(package) -> "
         "renef_exec(lua) / hook tools. Read resource renef://docs/lua-api for the full "
-        "Lua API (Module/Memory/hook/Java/Syscall/Thread/File/OS/KCov). Renef is NOT "
-        "Frida: no Interceptor/Java.perform. Renef 0.4.0 has its own "
-        "NativeFunction(addr[, retType[, argTypes]]) for calling native code. "
+        "Lua API (Module/Memory/Process/hook/Java/Syscall/Thread/File/OS/KCov). Renef is NOT "
+        "Frida: use hook() instead of Interceptor.attach, and no Java.perform. "
+        "Renef's own NativeFunction(addr[, retType[, argTypes]]) calls native code, and "
+        "Interceptor.replace(lib, offset, fn) / revert(lib, offset) swap a function. "
         "Java class names use slashes, e.g. 'com/example/Class'. Use pcall() "
         "around hooks for classes that may not exist."
     ),
 )
 
+
+def tool():
+    """Register a blocking function as a tool that runs in a worker thread.
+
+    Returns the original function, so tools can call each other directly.
+    """
+    def register(fn):
+        @functools.wraps(fn)
+        async def run(*args, **kwargs):
+            return await anyio.to_thread.run_sync(
+                functools.partial(fn, *args, **kwargs), abandon_on_cancel=True)
+
+        mcp.tool()(run)
+        return fn
+
+    return register
+
+
 MAX_OUTPUT_CHARS = 60_000
 MAX_MEM_READ = 4096
+LUA_API_DOC = Path(__file__).resolve().parent / "docs" / "lua-api.md"
 
 # On-device install paths (match the upstream server's RENEF_PAYLOAD_PATH).
 SERVER_BIN = "/data/local/tmp/renef_server"
@@ -118,15 +142,30 @@ def _format_symbols(items: list, filter_sub: str, limit: int) -> str:
 # status / discovery tools
 # ---------------------------------------------------------------------------
 
+def _server_reachable() -> bool:
+    """Ping renef_server without disturbing the session.
+
+    The server handles one connection at a time, so while this process holds
+    one, a second connection would never be answered.
+    """
+    with MANAGER.try_lock(1.0) as free:
+        if not free:
+            return True  # another call is using the connection right now
+        if MANAGER.connected():
+            return bool(MANAGER.call(lambda c: c.ping()))
+        return adb.ping_server()
+
+
 def _status_text() -> str:
     lines = []
 
     try:
         serials = adb.device_serials()
         lines.append(f"adb devices: {', '.join(serials) if serials else '(none)'}")
+        if config.serial():
+            lines.append(f"selected device: {config.serial()}")
     except adb.AdbError as e:
         lines.append(f"adb devices: ERROR ({e})")
-        serials = []
 
     if config.uses_local_forward():
         try:
@@ -136,40 +175,42 @@ def _status_text() -> str:
     else:
         lines.append(f"adb forward: n/a (direct TCP to {config.host()})")
 
-    # Probe over a separate short-lived socket: a status check must never
-    # touch (let alone close) the client that owns the live target session.
     try:
-        reachable = adb.ping_server()
+        reachable = _server_reachable()
         lines.append(f"renef_server ping: {'pong (reachable)' if reachable else 'NO RESPONSE'}")
         if not reachable:
             lines.append(
-                '  hint: start it with  adb shell "su -c \'/data/local/tmp/renef_server\'"'
+                "  hint: run renef_server_start. If it is already running, another client may "
+                "be connected: the server handles one at a time."
             )
     except Exception as e:  # noqa: BLE001
         lines.append(f"renef_server ping: ERROR ({e})")
 
     if MANAGER.is_active():
-        try:
-            out = _run_lua("print('alive', OS.getpid())")
-            lines.append(
-                f"session: ACTIVE pid={MANAGER.pid} ({MANAGER.last_action}) eval-check: {out}"
-            )
-        except Exception as e:  # noqa: BLE001
-            lines.append(f"session: ACTIVE pid={MANAGER.pid} but eval failed: {e}")
+        label = f"session: ACTIVE pid={MANAGER.pid} ({MANAGER.last_action})"
+        with MANAGER.try_lock(1.0) as free:
+            if not free:
+                lines.append(f"{label} busy with another call")
+            else:
+                try:
+                    out = _run_lua("print('alive ' .. OS.getpid())", total_cap=10.0)
+                    lines.append(f"{label} eval-check: {out}")
+                except Exception as e:  # noqa: BLE001
+                    lines.append(f"{label} but eval failed: {e}")
     else:
         lines.append("session: none (use renef_attach or renef_spawn)")
 
     return "\n".join(lines)
 
 
-@mcp.tool()
+@tool()
 def renef_status() -> str:
     """Check the whole chain: adb device, adb port forward, renef_server reachability
     (ping/pong), and active target session. Start here."""
     return _status_text()
 
 
-@mcp.tool()
+@tool()
 def renef_list_apps(third_party_only: bool = False) -> str:
     """List installed packages on the device (via adb, no session needed).
     Set third_party_only=true to skip system packages."""
@@ -179,7 +220,7 @@ def renef_list_apps(third_party_only: bool = False) -> str:
     return _truncate(f"{len(pkgs)} packages:\n" + "\n".join(pkgs))
 
 
-@mcp.tool()
+@tool()
 def renef_list_processes() -> str:
     """List running userland processes (pid + name) on the device, for renef_attach."""
     procs = adb.list_processes()
@@ -236,55 +277,60 @@ def _download_binaries() -> Path:
     import hashlib
     import shutil
     import tarfile
+    import urllib.error
     import urllib.request
 
     tag = "v" + _package_version()
     cache = Path.home() / ".cache" / "android-renef-mcp" / tag
     server_bin, agent_bin = cache / "renef_server", cache / "libagent.so"
-    if server_bin.is_file() and agent_bin.is_file():
-        return cache
+    tarball, sums = cache / "renef-android-arm64.tar.gz", cache / "SHA256SUMS.txt"
+    base = f"https://github.com/FlyPhantomFly/android-renef-mcp/releases/download/{tag}"
 
-    def _fetch(url: str, dest: Path) -> None:
-        with urllib.request.urlopen(url, timeout=180) as resp, open(dest, "wb") as f:
-            shutil.copyfileobj(resp, f)
+    def _fetch(dest: Path) -> None:
+        url = f"{base}/{dest.name}"
+        part = dest.with_name(dest.name + ".part")
+        try:
+            with urllib.request.urlopen(url, timeout=180) as resp, open(part, "wb") as f:
+                shutil.copyfileobj(resp, f)
+        except urllib.error.HTTPError as e:
+            raise RenefError(
+                f"could not download {url} (HTTP {e.code}). If release {tag} is not "
+                "published yet, build Renef and use source='build'."
+            ) from e
+        except OSError as e:
+            raise RenefError(f"could not download {url} ({e})") from e
+        os.replace(part, dest)
 
     def _sha256(path: Path) -> str:
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    def _expected_hash(sums: Path) -> str | None:
+    def _expected_hash() -> str | None:
         hashes = _parse_md5sums(sums.read_text(encoding="utf-8"))
-        return next((v for k, v in hashes.items()
-                     if k.endswith("renef-android-arm64.tar.gz")), None)
+        return next((v for k, v in hashes.items() if k.endswith(tarball.name)), None)
 
     cache.mkdir(parents=True, exist_ok=True)
-    base = f"https://github.com/FlyPhantomFly/android-renef-mcp/releases/download/{tag}"
-    tarball, sums = cache / "renef-android-arm64.tar.gz", cache / "SHA256SUMS.txt"
+    if not (tarball.is_file() and sums.is_file() and _sha256(tarball) == _expected_hash()):
+        _fetch(tarball)
+        _fetch(sums)
 
-    # Cached files are re-verified on every use (a corrupted extraction must
-    # never be deployed). Only the small checksum file is fetched if it is
-    # missing; the tarball is re-downloaded if anything is stale.
-    if not (server_bin.is_file() and agent_bin.is_file()
-            and tarball.is_file() and sums.is_file()
-            and _sha256(tarball) == _expected_hash(sums)):
-        _fetch(f"{base}/renef-android-arm64.tar.gz", tarball)
-        _fetch(f"{base}/SHA256SUMS.txt", sums)
-
-    expected = _expected_hash(sums)
-    if not expected or _sha256(tarball) != expected:
+    actual, expected = _sha256(tarball), _expected_hash()
+    if not expected or actual != expected:
         shutil.rmtree(cache, ignore_errors=True)
         raise RenefError(
             "downloaded renef-android-arm64.tar.gz failed SHA256 verification "
-            f"(sha256 {_sha256(tarball)}, expected {expected or 'none'}); refusing to deploy"
+            f"(sha256 {actual}, expected {expected or 'none'}); refusing to deploy"
         )
 
-    def _extract(tf) -> None:
+    # Always extract again from the archive that was just verified. Extracted
+    # files left in the cache have no checksum of their own, and they run as
+    # root on the device.
+    server_bin.unlink(missing_ok=True)
+    agent_bin.unlink(missing_ok=True)
+    with tarfile.open(tarball) as tf:
         try:
             tf.extractall(cache, filter="data")  # PEP 706, Python >= 3.12 / backports
         except TypeError:
             _extract_archive_legacy(tf, cache)
-
-    with tarfile.open(tarball) as tf:
-        _extract(tf)
     if not (server_bin.is_file() and agent_bin.is_file()):
         shutil.rmtree(cache, ignore_errors=True)
         raise RenefError("downloaded archive did not contain renef_server and libagent.so")
@@ -312,13 +358,13 @@ def _resolve_bin_dir(source: str) -> tuple[Path, str]:
 
 
 def _server_pid() -> str:
-    try:
-        return adb.run_adb("shell", "pidof", "renef_server").strip()
-    except adb.AdbError:
-        return ""
+    """Pid(s) of renef_server, "" when it is not running. Raises AdbError when
+    the device could not be asked: that is not the same as "not running"."""
+    # pidof exits 1 when nothing matches; only real adb failures should raise.
+    return adb.device_adb("shell", "pidof renef_server || true").strip()
 
 
-@mcp.tool()
+@tool()
 def renef_server_deploy(source: str = "auto") -> str:
     """Push the built renef_server + libagent.so to the device, set permissions
     and the SELinux context the agent needs, and verify by md5.
@@ -340,10 +386,10 @@ def renef_server_deploy(source: str = "auto") -> str:
                 f"{path} not found (source={source}, resolved via {how}). "
                 "Build Renef first (cd <RENEF_HOME> && make) or use source='download'."
             )
-    adb.run_adb("push", str(server), SERVER_BIN + ".new", timeout=120)
-    adb.run_adb("push", str(agent), AGENT_BIN + ".new", timeout=120)
+    adb.device_adb("push", str(server), SERVER_BIN + ".new", timeout=120)
+    adb.device_adb("push", str(agent), AGENT_BIN + ".new", timeout=120)
     try:
-        adb.run_adb(
+        adb.device_adb(
             "shell",
             f"su -c 'mv -f {SERVER_BIN}.new {SERVER_BIN} && "
             f"mv -f {AGENT_BIN}.new {AGENT_BIN} && "
@@ -354,7 +400,7 @@ def renef_server_deploy(source: str = "auto") -> str:
         )
     finally:
         try:
-            adb.run_adb("shell", f"rm -f {SERVER_BIN}.new {AGENT_BIN}.new", timeout=15)
+            adb.device_adb("shell", f"rm -f {SERVER_BIN}.new {AGENT_BIN}.new", timeout=15)
         except adb.AdbError:
             pass
 
@@ -365,7 +411,7 @@ def renef_server_deploy(source: str = "auto") -> str:
                 h.update(chunk)
         return h.hexdigest()
 
-    remote = adb.run_adb("shell", f"su -c 'md5sum {SERVER_BIN} {AGENT_BIN}'", timeout=60)
+    remote = adb.device_adb("shell", f"su -c 'md5sum {SERVER_BIN} {AGENT_BIN}'", timeout=60)
     hashes = _parse_md5sums(remote)
     results = []
     for local, remote_path in ((server, SERVER_BIN), (agent, AGENT_BIN)):
@@ -377,7 +423,7 @@ def renef_server_deploy(source: str = "auto") -> str:
     results.append(f"agent path {AGENT_BIN} matches this build's RENEF_PAYLOAD_PATH")
     results.append(f"binaries: {how} ({bdir})")
     try:
-        ctx = adb.run_adb("shell", f"su -c 'ls -Z {AGENT_BIN}'", timeout=15).split()[0]
+        ctx = adb.device_adb("shell", f"su -c 'ls -Z {AGENT_BIN}'", timeout=15).split()[0]
         if "app_data_file" not in ctx:
             results.append(f"WARNING: agent context is {ctx}; targets may not be able to map it")
         else:
@@ -389,19 +435,19 @@ def renef_server_deploy(source: str = "auto") -> str:
     return "\n".join(results)
 
 
-@mcp.tool()
+@tool()
 def renef_server_start() -> str:
     """Start renef_server on the device as root (idempotent) and set up the adb
     port forward. Verifies with a ping."""
+    forward = adb.ensure_forward()
     pid = _server_pid()
     if pid:
-        reachable = adb.ping_server()
+        reachable = _server_reachable()
         return (f"renef_server already running (pid {pid}, "
-                f"{'reachable' if reachable else 'NO RESPONSE to ping'})")
-    adb.ensure_forward()
+                f"{'reachable' if reachable else 'NO RESPONSE to ping'}); {forward}")
     # One shell string: adb joins argv with spaces, so `su -c` must receive a
     # single quoted payload or it only takes the first word as the command.
-    adb.run_adb("shell", f"su -c 'nohup {SERVER_BIN} > {SERVER_LOG} 2>&1 &'", timeout=30)
+    adb.device_adb("shell", f"su -c 'nohup {SERVER_BIN} > {SERVER_LOG} 2>&1 &'", timeout=30)
     time.sleep(0.8)
     pid = _server_pid()
     if not pid:
@@ -411,39 +457,48 @@ def renef_server_start() -> str:
         )
     reachable = adb.ping_server()
     status = "reachable" if reachable else "started but ping failed (may still be binding)"
-    return f"renef_server started (pid {pid}, {status}); adb forward set"
+    return f"renef_server started (pid {pid}, {status}); {forward}"
 
 
-@mcp.tool()
+@tool()
 def renef_server_stop() -> str:
-    """Stop renef_server on the device (kill as root)."""
+    """Stop renef_server on the device (kill as root). Closes the current session."""
     pid = _server_pid()
     if not pid:
+        MANAGER.disconnect()
         return "renef_server is not running"
-    adb.run_adb("shell", f"su -c 'kill -9 {pid}'", timeout=30)
-    time.sleep(0.3)
-    return f"renef_server (pid {pid}) stopped" if not _server_pid() \
-        else f"kill sent to pid {pid} but it is still running"
+    adb.device_adb("shell", f"su -c 'kill -9 {pid}'", timeout=30)
+    deadline = time.monotonic() + 3.0
+    while (left := _server_pid()) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    if left:
+        return f"kill sent to pid {pid} but it is still running"
+    # After the kill, not before: a running watch or exec holds the session
+    # lock, and losing the connection is what ends it.
+    MANAGER.disconnect()
+    return f"renef_server (pid {pid}) stopped; session closed"
 
 
-@mcp.tool()
+@tool()
 def renef_server_restart() -> str:
-    """Restart renef_server on the device (stop, then start with port forward)."""
+    """Restart renef_server on the device (stop, then start with port forward).
+    Closes the current session: attach or spawn again afterwards."""
     stopped = renef_server_stop()
     if "not running" not in stopped and "still running" not in stopped:
         time.sleep(0.5)
     return stopped + "\n" + renef_server_start()
 
 
-@mcp.tool()
+@tool()
 def renef_server_logs(lines: int = 60) -> str:
     """Tail the renef_server log from the device (last <lines> lines, default 60)."""
     lines = max(1, min(int(lines), 500))
+    adb.target_serial()  # report a missing or ambiguous device as such
     try:
-        out = adb.run_adb("shell", "tail", "-n", str(lines), SERVER_LOG, timeout=30)
+        out = adb.device_adb("shell", "tail", "-n", str(lines), SERVER_LOG, timeout=30)
     except adb.AdbError:
         try:
-            out = adb.run_adb("shell", "tail", "-n", str(lines),
+            out = adb.device_adb("shell", "tail", "-n", str(lines),
                               "/data/local/tmp/renef.log", timeout=30)
         except adb.AdbError as e:
             raise RenefError(
@@ -457,9 +512,14 @@ def renef_server_logs(lines: int = 60) -> str:
 # session tools
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
+@tool()
 def renef_attach(pid: int) -> str:
     """Attach to a running process and inject the renef agent."""
+    with MANAGER.lock:
+        return _attach(int(pid))
+
+
+def _attach(pid: int) -> str:
     try:
         new_pid = MANAGER.attach(int(pid))
     except (RenefError, OSError):
@@ -468,15 +528,15 @@ def renef_attach(pid: int) -> str:
     # verify the agent responds so failures surface immediately
     try:
         _run_lua(f"print('attached ok, pid={new_pid}')")
-    except Exception:
+    except Exception as e:
         MANAGER.disconnect()
         raise RenefError(
-            f"attach({pid}) was accepted but agent eval failed - injection may have failed"
-        )
+            f"attach({pid}) was accepted but agent eval failed - injection may have failed: {e}"
+        ) from e
     return f"attached to pid {new_pid}. Use renef_exec to run Lua in it."
 
 
-@mcp.tool()
+@tool()
 def renef_spawn(package: str) -> str:
     """Spawn an app by package name, gated at startup (ptrace pause), inject the agent.
     The first renef_exec auto-resumes the gated process; renef_resume resumes it
@@ -496,7 +556,7 @@ def renef_spawn(package: str) -> str:
     )
 
 
-@mcp.tool()
+@tool()
 def renef_resume() -> str:
     """Resume a spawn-gated process (after renef_spawn)."""
     def _resume(client) -> str:
@@ -506,7 +566,7 @@ def renef_resume() -> str:
     return out or "(no response from server)"
 
 
-@mcp.tool()
+@tool()
 def renef_disconnect() -> str:
     """Close the current target session (does not kill the target process)."""
     was = MANAGER.is_active()
@@ -518,24 +578,25 @@ def renef_disconnect() -> str:
 # execution tools
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
-def renef_exec(lua: str) -> str:
+@tool()
+def renef_exec(lua: str, timeout: float = 30.0) -> str:
     """Execute Lua code in the target process and return print() output.
-    Main tool. Examples: "print(Module.list())", "print(Memory.readString(args[0]))".
+    Main tool. Examples: "print(Module.list())",
+    "print(Memory.readString(Module.find('libc.so') + 1, 3))".
+    timeout: seconds to wait for the script to finish (1-600). A script that
+    times out keeps running in the target.
     Multi-line Lua is fine. See resource renef://docs/lua-api for the full API."""
     _require_session()
-    return _truncate(_run_lua(lua))
+    return _truncate(_run_lua(lua, total_cap=clamp_timeout(timeout)))
 
 
-@mcp.tool()
-def renef_load_script(path: str) -> str:
-    """Load a Lua script file from the MCP host machine and run it in the target."""
+@tool()
+def renef_load_script(path: str, timeout: float = 60.0) -> str:
+    """Load a Lua script file from the MCP host machine and run it in the target.
+    timeout: seconds to wait for it to finish (1-600)."""
     _require_session()
-
-    def _load(client):
-        return client.load_script(path)
-
-    is_err, text = MANAGER.call(_load)
+    limit = clamp_timeout(timeout)
+    is_err, text = MANAGER.with_target(lambda c: c.load_script(path, total_cap=limit))
     if is_err:
         raise RenefError(f"script failed:\n{text}")
     return _truncate(text or "(script ran, no output)")
@@ -545,25 +606,25 @@ def renef_load_script(path: str) -> str:
 # memory tools
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
-def renef_mem_scan(pattern: str, module: str = "") -> str:
+@tool()
+def renef_mem_scan(pattern: str, module: str = "", timeout: float = 60.0) -> str:
     """Scan memory for a hex pattern. Prefer module="libfoo.so": it uses Lua
     Memory.search and supports spaces and ?? wildcards (e.g. "CA FE ?? BE").
-    Without module, the upstream full-process scan is used: compact hex only and
-    it can exceed the server's ~10s response cap (an error will say so)."""
+    Without module, the upstream full-process scan is used: compact hex only, and a
+    large app can take tens of seconds.
+    timeout: seconds to wait for the result (up to 120 without module, 600 with)."""
     _require_session()
     # Validate locally: the upstream ms command silently corrupts spaced or
     # wildcard patterns instead of rejecting them.
     normalize_hex_pattern(pattern, wildcards=bool(module.strip()))
 
-    def _scan(client) -> str:
-        return client.memscan(pattern, module)
-
-    raw = str(MANAGER.call(_scan))
+    limit = clamp_timeout(timeout) if module.strip() else clamp_timeout(
+        timeout, MAX_FULL_SCAN_TIMEOUT)
+    raw = str(MANAGER.with_target(lambda c: c.memscan(pattern, module, timeout=limit)))
     return _truncate(raw.strip() or "(no matches)")
 
 
-@mcp.tool()
+@tool()
 def renef_mem_read(addr: str, size: int = 64) -> str:
     """Read bytes from target memory and return a hexdump. addr accepts decimal or 0x-hex.
     size is capped at 4096 bytes."""
@@ -595,7 +656,7 @@ def _mem_read_impl(address: int, size: int) -> str:
     return _hexdump(data[:size], address)
 
 
-@mcp.tool()
+@tool()
 def renef_mem_read_value(addr: str, size: int = 4, signed: bool = False) -> str:
     """Read an integer from target memory. size: 1, 2, 4 or 8 bytes (unsigned unless signed=true)."""
     _require_session()
@@ -612,13 +673,15 @@ def renef_mem_read_value(addr: str, size: int = 4, signed: bool = False) -> str:
         value = int(val_s)
     except ValueError as e:
         raise RenefError(f"unexpected agent response: {val_s!r}") from e
-    if signed and value >= (1 << (size * 8 - 1)):
-        value -= 1 << (size * 8)
-    mask = (1 << (size * 8)) - 1
-    return f"{addr} ({size}B) = {value} (0x{value & mask:x})"
+    # Lua integers are signed 64-bit, so the agent prints large U64 values as
+    # negative. Work from the raw bits.
+    bits = size * 8
+    raw = value & ((1 << bits) - 1)
+    value = raw - (1 << bits) if signed and raw >> (bits - 1) else raw
+    return f"{addr} ({size}B) = {value} (0x{raw:x})"
 
 
-@mcp.tool()
+@tool()
 def renef_mem_read_string(addr: str, max_len: int = 256) -> str:
     """Read a NUL-terminated C string from target memory."""
     _require_session()
@@ -633,7 +696,7 @@ def renef_mem_read_string(addr: str, max_len: int = 256) -> str:
     return out
 
 
-@mcp.tool()
+@tool()
 def renef_mem_write(addr: str, hex_bytes: str) -> str:
     """Write raw bytes to target memory. hex_bytes: hex string, spaces allowed, e.g. "1F 20 03 D5"."""
     _require_session()
@@ -657,33 +720,38 @@ def renef_mem_write(addr: str, hex_bytes: str) -> str:
     return f"wrote {len(data)} bytes at {addr}"
 
 
-@mcp.tool()
-def renef_mem_write_value(addr: str, value: int, size: int = 4) -> str:
-    """Write an integer to target memory. size: 1, 2, 4 or 8 bytes."""
+@tool()
+def renef_mem_write_value(addr: str, value: Union[int, str], size: int = 4) -> str:
+    """Write an integer to target memory. size: 1, 2, 4 or 8 bytes.
+    value is unsigned; pass values above 2^53 as a string ("0xffffffffffffffff"),
+    because some clients round large JSON numbers."""
     _require_session()
     address = _to_int(addr, "addr")
-    value = int(value)
+    value = _to_int(value, "value") if isinstance(value, str) else int(value)
     size = int(size)
     if size not in (1, 2, 4, 8):
         raise ValueError("size must be 1, 2, 4 or 8")
-    if not (0 <= value < (1 << (size * 8))):
+    bits = size * 8
+    if not (0 <= value < (1 << bits)):
         raise ValueError(f"value does not fit in {size} byte(s) as unsigned")
+    # Lua integers are signed 64-bit; a larger decimal literal becomes a float.
+    lua_value = value - (1 << 64) if value >> 63 else value
     # Memory.writeU* returns nothing on success (raw dereference) - verify by reading back
     lua = (
-        f"Memory.writeU{size * 8}(0x{address:x}, {value}); "
-        f"print('VERIFY ' .. string.format('0x%x', Memory.readU{size * 8}(0x{address:x})))"
+        f"Memory.writeU{bits}(0x{address:x}, {lua_value}); "
+        f"print('VERIFY ' .. string.format('0x%x', Memory.readU{bits}(0x{address:x})))"
     )
     is_err, text = MANAGER.exec(lua, total_cap=10.0)
-    expected = value & ((1 << (size * 8)) - 1)
-    if is_err or f"0x{expected:x}" not in text:
+    match = re.search(r"(?m)^VERIFY 0x([0-9a-f]+)$", text)
+    if is_err or match is None or int(match.group(1), 16) != value:
         raise RenefError(
             f"write_value failed at 0x{address:x} (read back {text.strip()!r}, "
-            f"expected 0x{expected:x}) - target may have crashed or memory is not writable"
+            f"expected 0x{value:x}) - target may have crashed or memory is not writable"
         )
     return f"wrote {value} (0x{value:x}) as {size}B at {addr} (verified)"
 
 
-@mcp.tool()
+@tool()
 def renef_mem_patch(addr: str, hex_bytes: str) -> str:
     """Write raw bytes to target memory using Memory.patch, which handles
     mprotect internally (works on read-only code pages that renef_mem_write
@@ -713,7 +781,7 @@ def renef_mem_patch(addr: str, hex_bytes: str) -> str:
 # module tools
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
+@tool()
 def renef_module_list() -> str:
     """List loaded modules/libraries in the target process (base address, name, path)."""
     _require_session()
@@ -721,7 +789,7 @@ def renef_module_list() -> str:
     def _list(client):
         return client.module_list()
 
-    mods = MANAGER.call(_list)
+    mods = MANAGER.with_target(_list)
     if not mods:
         return "(no modules)"
     return _truncate(
@@ -730,7 +798,7 @@ def renef_module_list() -> str:
     )
 
 
-@mcp.tool()
+@tool()
 def renef_module_find(name: str) -> str:
     """Get the base address of a loaded module, e.g. renef_module_find("libc.so")."""
     _require_session()
@@ -738,13 +806,13 @@ def renef_module_find(name: str) -> str:
     def _find(client):
         return client.module_find(name.strip())
 
-    base = MANAGER.call(_find)
+    base = MANAGER.with_target(_find)
     if base is None:
         return f"module {name!r} not found (check name with renef_module_list)"
     return f"{name} base = 0x{base:x}"
 
 
-@mcp.tool()
+@tool()
 def renef_module_exports(name: str, filter: str = "", limit: int = 200) -> str:
     """List exported symbols of a module. Use filter to substring-match names, limit to cap output."""
     _require_session()
@@ -752,13 +820,13 @@ def renef_module_exports(name: str, filter: str = "", limit: int = 200) -> str:
     def _exports(client):
         return client.module_exports(name.strip())
 
-    items = MANAGER.call(_exports)
+    items = MANAGER.with_target(_exports)
     if not items:
         return f"no exports for {name!r}"
     return _format_symbols(items, filter, int(limit))
 
 
-@mcp.tool()
+@tool()
 def renef_module_symbols(name: str, filter: str = "", limit: int = 200) -> str:
     """List all symbols (including non-exported) of a module. filter/limit as in renef_module_exports."""
     _require_session()
@@ -766,20 +834,20 @@ def renef_module_symbols(name: str, filter: str = "", limit: int = 200) -> str:
     def _symbols(client):
         return client.module_symbols(name.strip())
 
-    items = MANAGER.call(_symbols)
+    items = MANAGER.with_target(_symbols)
     if not items:
         return f"no symbols for {name!r}"
     return _format_symbols(items, filter, int(limit))
 
 
-@mcp.tool()
+@tool()
 def renef_sections(lib: str) -> str:
     """List ELF sections of a loaded library (upstream `sec` command)."""
     _require_session()
-    return _truncate(str(MANAGER.call(lambda c: c.sections(lib))))
+    return _truncate(str(MANAGER.with_target(lambda c: c.sections(lib))))
 
 
-@mcp.tool()
+@tool()
 def renef_hook_generate(lib: str, symbol_or_offset: str = "") -> str:
     """Generate a ready-to-run Lua hook template (upstream `hookgen` command).
     With an exported symbol it resolves the offset first (needs a session):
@@ -795,17 +863,17 @@ def renef_hook_generate(lib: str, symbol_or_offset: str = "") -> str:
         def _resolve(client):
             return client.module_exports(lib.strip())
 
-        matches = MANAGER.call(_resolve)
+        matches = MANAGER.with_target(_resolve)
         match = next((i for i in matches if i.get("name") == selector), None)
         if match is None:
             raise RenefError(
                 f"symbol {selector!r} is not exported by {lib!r}; use an offset "
                 "or check renef_module_exports")
         selector = f"0x{match['offset']:x}"
-    return _truncate(str(MANAGER.call(lambda c: c.hookgen(lib, selector))))
+    return _truncate(str(MANAGER.with_target(lambda c: c.hookgen(lib, selector))))
 
 
-@mcp.tool()
+@tool()
 def renef_framework_detect() -> str:
     """Detect the app framework (Flutter, React Native, Unity, Xamarin,
     Cordova/Ionic) by checking for its characteristic libraries. Needs a session."""
@@ -844,7 +912,20 @@ end
 # hook tools
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
+def _callback_table(on_enter: str, on_leave: str, caller: str = "") -> str:
+    """Lua table for hook(). The newline before `end` keeps a trailing `--`
+    comment in a callback from swallowing it."""
+    fields = []
+    if on_enter.strip():
+        fields.append(f"onEnter = function(args) {on_enter}\nend")
+    if on_leave.strip():
+        fields.append(f"onLeave = function(retval) {on_leave}\nend")
+    if caller.strip():
+        fields.append(f"caller = {quote(caller.strip())}")
+    return "{ " + ", ".join(fields) + " }"
+
+
+@tool()
 def renef_hook_native(lib: str, offset: str, on_enter: str = "", on_leave: str = "",
                       caller: str = "") -> str:
     """Install a native hook at offset (from library base) in lib, e.g. renef_hook_native("libc.so", "0x1234",
@@ -854,26 +935,19 @@ def renef_hook_native(lib: str, offset: str, on_enter: str = "", on_leave: str =
     caller selects the upstream PLT/GOT backend (e.g. caller="libtarget.so");
     omit it for a trampoline hook. There is no separate hook_type: upstream
     ignores the old --hook= argument and auto-selects from caller.
-    WARNING: do not hook ultra-hot functions like clock_gettime/read/write - the agent's
-    own output path may call them, causing recursive hooks that crash the target."""
+    The agent's own calls never trigger hooks, but a print in a hook on a very hot
+    function (malloc, read, clock_gettime) slows the app and floods the output:
+    filter inside the callback, or install it through renef_exec with
+    hook(lib, offset, {async = true, onEnter = ...}) to run the callback off the hot path."""
     _require_session()
     address = _to_int(offset, "offset")
-    callbacks = (
-        "{ "
-        + (f"onEnter = function(args) {on_enter} end" if on_enter.strip() else "")
-        + (", " if on_enter.strip() and on_leave.strip() else "")
-        + (f"onLeave = function(retval) {on_leave} end" if on_leave.strip() else "")
-        + (", " if caller.strip() and (on_enter.strip() or on_leave.strip()) else "")
-        + (f"caller = {quote(caller.strip())}" if caller.strip() else "")
-        + " }"
-    )
-    lua = f"hook({quote(lib.strip())}, 0x{address:x}, {callbacks})"
+    lua = f"hook({quote(lib.strip())}, 0x{address:x}, {_callback_table(on_enter, on_leave, caller)})"
     _run_lua(lua, total_cap=15.0)
     suffix = f" (caller={caller.strip()})" if caller.strip() else ""
     return f"native hook installed at {lib}+{offset}{suffix}"
 
 
-@mcp.tool()
+@tool()
 def renef_hook_java(class_name: str, method: str, signature: str, on_enter: str = "", on_leave: str = "") -> str:
     """Install a Java method hook. class_name in JNI slash format (e.g. "com/example/Class"),
     signature in JNI format (e.g. "(Ljava/lang/String;)Z").
@@ -886,17 +960,13 @@ def renef_hook_java(class_name: str, method: str, signature: str, on_enter: str 
     _require_session()
     lua = (
         f"hook({quote(class_name.strip())}, {quote(method.strip())}, {quote(signature.strip())}, "
-        "{ "
-        + (f"onEnter = function(args) {on_enter} end" if on_enter.strip() else "")
-        + (", " if on_enter.strip() and on_leave.strip() else "")
-        + (f"onLeave = function(retval) {on_leave} end" if on_leave.strip() else "")
-        + " })"
+        + _callback_table(on_enter, on_leave) + ")"
     )
     _run_lua(lua, total_cap=15.0)
     return f"java hook installed: {class_name}.{method} {signature}"
 
 
-@mcp.tool()
+@tool()
 def renef_java_method_info(class_name: str, method: str, signature: str) -> str:
     """Inspect one Java method's ART record (upstream Java.methodInfo).
     class_name uses JNI slashes; signature is the JNI signature.
@@ -922,7 +992,7 @@ end
     return _truncate(_run_lua(lua, total_cap=15.0))
 
 
-@mcp.tool()
+@tool()
 def renef_list_hooks() -> str:
     """List active native hooks in the target process. Upstream's registry is
     native-only: Java hooks (renef_hook_java) do not appear here and cannot be
@@ -933,21 +1003,26 @@ def renef_list_hooks() -> str:
     def _hooks(client) -> str:
         return client.hooks()
 
-    out = str(MANAGER.call(_hooks))
+    out = str(MANAGER.with_target(_hooks))
     return _truncate(out or "(no active native hooks)")
 
 
-@mcp.tool()
+@tool()
 def renef_unhook(hook_id: str) -> str:
     """Remove a hook by id (from renef_list_hooks), or "all" to remove every hook."""
     _require_session()
-    s = str(hook_id).strip()
+    with MANAGER.lock:  # listing and removal must see the same hooks
+        return _unhook(str(hook_id).strip())
 
-    def _unhook(client, hid) -> str:
-        return client.unhook(hid)
+
+def _unhook_one(client, hid: int) -> str:
+    return client.unhook(hid)
+
+
+def _unhook(s: str) -> str:
 
     if s.lower() == "all":
-        listing = str(MANAGER.call(lambda c: c.hooks()))
+        listing = str(MANAGER.with_target(lambda c: c.hooks()))
         ids = sorted(
             int(m.group(1))
             for m in re.finditer(r"(?m)^\s*\[(\d+)\](.*)$", listing or "")
@@ -956,11 +1031,11 @@ def renef_unhook(hook_id: str) -> str:
         if ids:
             results = []
             for hid in ids:
-                results.append(f"#{hid}: {str(MANAGER.call(lambda c, h=hid: c.unhook(h))).strip() or 'ok'}")
+                reply = MANAGER.with_target(functools.partial(_unhook_one, hid=hid))
+                results.append(f"#{hid}: {reply.strip() or 'ok'}")
             return f"removed {len(ids)} hook(s):\n" + "\n".join(results)
-        # Listing unavailable (e.g. a hook print storm hides it): upstream
-        # understands a literal `unhook all`, so use it directly.
-        raw = str(MANAGER.call(lambda c: c.unhook("all"))).strip()
+        # Nothing listed. Upstream also understands a literal `unhook all`.
+        raw = str(MANAGER.with_target(lambda c: c.unhook("all"))).strip()
         if raw.lstrip().lower().startswith(("error", "fail")):
             raise RenefError(f"unhook all failed: {raw}")
         return raw or "(no hooks to remove)"
@@ -968,13 +1043,13 @@ def renef_unhook(hook_id: str) -> str:
         hid = int(s, 0)
     except ValueError as e:
         raise ValueError("hook_id must be an integer or 'all'") from e
-    out = str(MANAGER.call(lambda c: c.unhook(hid))).strip()
+    out = str(MANAGER.with_target(lambda c: c.unhook(hid))).strip()
     if out.lstrip().lower().startswith(("error", "fail")):
         raise RenefError(f"unhook({hid}) failed: {out}")
     return f"hook #{hid} removed" + (f" ({out})" if out else "")
 
 
-@mcp.tool()
+@tool()
 def renef_watch(seconds: float = 5.0) -> str:
     """Collect hook output for a time window (blocks, exclusive). Install hooks first
     (renef_hook_native / renef_hook_java), then call this to capture their prints.
@@ -985,11 +1060,11 @@ def renef_watch(seconds: float = 5.0) -> str:
     def _watch(client) -> str:
         return client.watch_collect(seconds)
 
-    text = str(MANAGER.call(_watch)).strip()
+    text = str(MANAGER.with_target(_watch)).strip()
     return _truncate(text or f"(no hook output within {seconds}s)")
 
 
-@mcp.tool()
+@tool()
 def renef_backtrace() -> str:
     """Print the current thread call stack in the target process (useful inside hook debugging)."""
     _require_session()
@@ -1000,7 +1075,7 @@ def renef_backtrace() -> str:
 # script library (vendored from ahmeth4n/renef-mcp, MIT)
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
+@tool()
 def renef_list_scripts() -> str:
     """List the bundled Renef Lua example scripts (hook demos, tracing,
     flutter_ssl / ssl_unpin / root_bypass bypasses). Load one with renef_get_script
@@ -1011,7 +1086,7 @@ def renef_list_scripts() -> str:
     return f"{len(names)} scripts:\n" + "\n".join(names)
 
 
-@mcp.tool()
+@tool()
 def renef_get_script(name: str) -> str:
     """Return the Lua source of a bundled script (see renef_list_scripts), e.g.
     renef_get_script("flutter_ssl")."""
@@ -1026,7 +1101,7 @@ def renef_get_script(name: str) -> str:
 # technique documentation (vendored from ahmeth4n/renef-mcp, MIT)
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
+@tool()
 def renef_technique_list() -> str:
     """List available technique knowledge bases and their platforms
     (e.g. ssl_pinning: android_native, flutter, react_native, unity, xamarin, cordova_ionic)."""
@@ -1037,7 +1112,7 @@ def renef_technique_list() -> str:
     return "technique categories:\n" + "\n".join(lines)
 
 
-@mcp.tool()
+@tool()
 def renef_technique(category: str = "ssl_pinning", platform: str = "android") -> str:
     """Return the assembled technique guide for a platform, e.g.
     renef_technique("ssl_pinning", "flutter") or platform="react_native"/"unity"/"xamarin"."""
@@ -1053,30 +1128,18 @@ def renef_technique(category: str = "ssl_pinning", platform: str = "android") ->
 # ---------------------------------------------------------------------------
 
 @mcp.resource("renef://status")
-def resource_status() -> str:
+async def resource_status() -> str:
     """Current renef chain status as compact text."""
     try:
-        return _status_text()
+        return await anyio.to_thread.run_sync(_status_text, abandon_on_cancel=True)
     except Exception as e:  # noqa: BLE001
         return f"status error: {e}"
 
 
 @mcp.resource("renef://docs/lua-api")
 def resource_lua_api() -> str:
-    """Full Renef Lua API reference (Module, Memory, hook, Java, Syscall, Thread, File, OS, KCov)."""
-    p = config.lua_api_doc_path()
-    if p.is_file():
-        return p.read_text(encoding="utf-8", errors="replace")
-    return (
-        "RENEF_AI_PROMPT.md not found at "
-        f"{p}. Set RENEF_HOME to your renef checkout. Quick API:\n"
-        "hook(lib, offset, {onEnter=function(args) end, onLeave=function(retval) return retval end})\n"
-        'hook("com/example/Class", "method", "(Ljava/lang/String;)Z", {onEnter=function(args) args.skip=true end})\n'
-        "Module.list/exports/symbols | Memory.read/write/patch/readU8..U64/search | "
-        "Java.use(cls):call(m,sig,...) | Java.methodInfo(cls, m, sig) | "
-        "Java.enumerateLoadedClasses() | NativeFunction(addr[, retType[, argTypes]]) | "
-        "Syscall.trace(...) | Thread.backtrace()"
-    )
+    """Full Renef Lua API reference (Module, Memory, Process, hook, Java, Syscall, Thread, File, OS, KCov)."""
+    return LUA_API_DOC.read_text(encoding="utf-8")
 
 
 @mcp.prompt()
@@ -1085,8 +1148,9 @@ def renef_expert(task: str = "hook a function and log its arguments") -> str:
     return (
         "You are writing Lua scripts for Renef (Android ARM64 dynamic instrumentation). "
         "You are NOT writing Frida code: no Interceptor.attach, no Java.perform. "
-        "Renef 0.4.0 does have its own NativeFunction(addr[, retType[, argTypes]]) "
-        "for calling native code; do not confuse it with Frida's.\n\n"
+        "Renef has its own NativeFunction(addr[, retType[, argTypes]]) for calling native "
+        "code, and Interceptor.replace(lib, offset, fn) / Interceptor.revert(lib, offset); "
+        "the arguments differ from Frida's.\n\n"
         f"Task: {task}\n\n"
         "Workflow:\n"
         "1. renef_status - verify server + session.\n"

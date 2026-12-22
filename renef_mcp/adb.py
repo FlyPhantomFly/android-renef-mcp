@@ -45,33 +45,59 @@ def device_serials() -> tuple[str, ...]:
     return tuple(serials)
 
 
-def first_device() -> str | None:
+def target_serial() -> str:
+    """Serial of the one device every tool talks to.
+
+    RENEF_SERIAL / ANDROID_SERIAL decide.  Without them exactly one device must
+    be attached: picking the first of several could deploy to, or instrument,
+    the wrong phone.
+    """
+    configured = config.serial()
+    if configured:
+        return configured
     serials = device_serials()
-    return serials[0] if serials else None
+    if not serials:
+        raise AdbError(
+            "No adb device in 'device' state found. Connect a device and enable USB debugging."
+        )
+    if len(serials) > 1:
+        raise AdbError(
+            f"more than one adb device is attached ({', '.join(serials)}). Set RENEF_SERIAL "
+            "to the one to use in the MCP server's environment and restart the MCP client."
+        )
+    return serials[0]
+
+
+def device_adb(*args: str, timeout: float = 20.0) -> str:
+    """Run an adb command against the selected device."""
+    return run_adb("-s", target_serial(), *args, timeout=timeout)
 
 
 def ensure_forward() -> str:
-    """Make sure tcp:<RENEF_PORT> is forwarded to the device server socket.
+    """Make sure tcp:<RENEF_PORT> is forwarded to the selected device's server.
 
     Returns a short human description of what was done. Skips entirely when
-    RENEF_HOST points at a remote (non-loopback) server.
+    RENEF_HOST points at a remote (non-loopback) server.  A forward on the same
+    port that belongs to another device or service is an error: using it would
+    instrument the wrong device, and replacing it could break someone else's.
     """
     if not config.uses_local_forward():
         return f"direct TCP mode (RENEF_HOST={config.host()}), no adb forward needed"
 
-    port = config.port()
-    local = f"tcp:{port}"
-    out = run_adb("forward", "--list")
-    for line in out.splitlines():
+    serial = target_serial()
+    local = f"tcp:{config.port()}"
+    for line in run_adb("forward", "--list").splitlines():
         parts = line.split()
-        if len(parts) >= 3 and parts[1] == local:
-            return f"adb forward already set: {parts[0]} {local} -> {parts[2]}"
-
-    serial = first_device()
-    if serial is None:
+        if len(parts) < 3 or parts[1] != local:
+            continue
+        if parts[0] == serial and parts[2] == config.FORWARD_REMOTE:
+            return f"adb forward already set: {serial} {local} -> {parts[2]}"
         raise AdbError(
-            "No adb device in 'device' state found. Connect a device and enable USB debugging."
+            f"{local} is already forwarded to {parts[2]} on {parts[0]}, not to "
+            f"renef_server on {serial}. Remove it with 'adb forward --remove {local}', "
+            "or set RENEF_PORT to a free port."
         )
+
     run_adb("-s", serial, "forward", local, config.FORWARD_REMOTE)
     return f"adb forward set: {serial} {local} -> {config.FORWARD_REMOTE}"
 
@@ -88,31 +114,12 @@ def ping_server(timeout: float = 3.0) -> bool:
         return False
 
 
-def raw_command(command: str, timeout: float = 5.0) -> str:
-    """Send a raw server-level command (e.g. 'resume') and collect the response."""
-    with socket.create_connection((config.host(), config.port()), timeout=timeout) as s:
-        s.settimeout(timeout)
-        s.sendall(command.rstrip("\n").encode() + b"\n")
-        chunks = []
-        try:
-            while True:
-                data = s.recv(4096)
-                if not data:
-                    break
-                chunks.append(data.decode(errors="replace"))
-                if b"\n" in data:
-                    break
-        except socket.timeout:
-            pass
-        return "".join(chunks).strip()
-
-
 def list_packages(third_party_only: bool = False) -> list[str]:
     """Installed packages via adb (no server required)."""
     args = ["shell", "pm", "list", "packages"]
     if third_party_only:
         args.append("-3")
-    out = run_adb(*args, timeout=30.0)
+    out = device_adb(*args, timeout=30.0)
     pkgs = []
     for line in out.splitlines():
         line = line.strip()
@@ -123,7 +130,7 @@ def list_packages(third_party_only: bool = False) -> list[str]:
 
 def list_processes(limit: int = 300) -> list[dict]:
     """Running userland processes via adb: [{'pid': int, 'name': str}, ...]."""
-    out = run_adb("shell", "ps", "-A", "-o", "PID,NAME", timeout=30.0)
+    out = device_adb("shell", "ps", "-A", "-o", "PID,NAME", timeout=30.0)
     procs = []
     for line in out.splitlines()[1:]:
         line = line.strip()

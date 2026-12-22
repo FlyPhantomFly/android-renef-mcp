@@ -6,6 +6,12 @@ dist/
 build/
 .ruff_cache/
 .pytest_cache/
-tests/
+# Device-only scripts stay local; the offline unit tests are tracked.
+tests/test_e2e.py
+tests/test_frida_labs.py
+tests/lab_harness.py
+tests/survey_labs.py
+tests/verify_lab.py
+tests/fixtures/
 reports/
 scripts/Frida_Labs_Examples/README.md
