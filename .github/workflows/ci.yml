@@ -51,15 +51,17 @@ jobs:
         run: uv build
 
       - name: Check contents
+        # Listings go to files first: grep -q stops reading early, and under
+        # pipefail the writer's broken pipe would fail the step.
         run: |
           set -euo pipefail
-          wheel=$(ls dist/*.whl)
-          sdist=$(ls dist/*.tar.gz)
-          unzip -l "$wheel" | grep -q 'renef_mcp/docs/lua-api.md'
-          unzip -l "$wheel" | grep -q 'renef_mcp/BINARIES_PIN'
-          test "$(unzip -l "$wheel" | grep -c 'renef_mcp/scripts/.*\.lua')" -eq 19
-          if tar tzf "$sdist" | grep -E '/(\.opencode|\.claude|\.github|reports)/'; then
+          unzip -Z1 dist/*.whl > wheel.txt
+          tar tzf dist/*.tar.gz > sdist.txt
+          grep -q '^renef_mcp/docs/lua-api.md$' wheel.txt
+          grep -q '^renef_mcp/BINARIES_PIN$' wheel.txt
+          test "$(grep -c '^renef_mcp/scripts/.*\.lua$' wheel.txt)" -eq 19
+          if grep -E '/(\.opencode|\.claude|\.github|reports)/' sdist.txt; then
             echo "sdist contains development-only files" >&2
             exit 1
           fi
-          tar tzf "$sdist" | grep -q '/tests/test_client.py'
+          grep -q '/tests/test_client.py$' sdist.txt
