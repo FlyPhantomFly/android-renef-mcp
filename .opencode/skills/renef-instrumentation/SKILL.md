@@ -73,6 +73,7 @@ An empty watch means the code path did not run or the hook is in the wrong place
 | `connection to renef_server lost` | The server or app died; the session is already closed. Check `renef_status`, then attach or spawn again |
 | `The target process or its agent is gone` | Same: the session is closed |
 | `full-process scan did not finish within Ns` | Raise `timeout` (up to 120), or pass `module=` |
+| The target dies right after attach or spawn with `SIGTRAP (TRAP_BRKPT)` at an address ending in `060` | The injector could not `dlopen` `/data/local/tmp/libagent.so`. A root-hiding module (for example SUSFS `sus_path.txt`) hides `/data/local/tmp` from apps. Tell the user; do not change their hiding config yourself |
 
 After a crash or timeout, check that the app is still alive before trusting later results.
 
