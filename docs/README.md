@@ -33,6 +33,15 @@ reach for it.
    wrong the first time (a crash on attach, a hook that never fires, a timeout,
    two devices attached) and exactly what each one means.
 
+## Worked examples and deeper material
+
+6. **[Worked example: defeating SSL pinning](walkthrough-ssl-unpinning.md)** — a
+   full session end to end: identify the stack, spawn held, apply a bypass,
+   verify, clean up. The Java, native, and Flutter cases.
+7. **[Advanced topics](advanced.md)** — the line protocol under load, the two
+   hook backends, passive memory forensics, a limits reference, running your own
+   binaries, mcp 1.x/2.x and tool annotations.
+
 ## A note on safety and scope
 
 Renef is a dynamic-instrumentation tool for **security research, app analysis,

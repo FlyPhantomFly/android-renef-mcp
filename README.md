@@ -25,7 +25,9 @@ newcomers: [getting started](docs/getting-started.md) (install to first hook),
 [how it works](docs/how-it-works.md) (the architecture), [using the
 tools](docs/using-the-tools.md) (task-by-task walkthroughs), [Renef Lua in five
 minutes](docs/lua-primer.md), and [troubleshooting](docs/troubleshooting.md).
-The rest of this README is the reference.
+There's also a worked [SSL-unpinning walkthrough](docs/walkthrough-ssl-unpinning.md)
+and an [advanced topics](docs/advanced.md) guide. The rest of this README is the
+reference.
 
 ## Relationship to renef-mcp
 
