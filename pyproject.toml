@@ -1,6 +1,6 @@
 [project]
 name = "android-renef-mcp"
-version = "0.2.0"
+version = "0.2.1"
 description = "MCP server for Renef - dynamic instrumentation toolkit for Android ARM64"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -29,8 +29,9 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["renef_mcp"]
 
-# The source archive carries the package, its offline tests and the docs a
-# packager needs; agent skills, workflows and local reports stay out.
+# The source archive carries the package, its offline tests, the novice guide
+# in docs/ and the docs a packager needs; agent skills, workflows and local
+# reports stay out.
 [tool.hatch.build.targets.sdist]
 include = [
     "renef_mcp/",
@@ -38,6 +39,7 @@ include = [
     "tests/test_*.py",
     "scripts/",
     "README.md",
+    "docs/",
     "LICENSE",
     "Makefile",
     "pyproject.toml",

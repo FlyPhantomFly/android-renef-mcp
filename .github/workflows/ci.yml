@@ -70,3 +70,4 @@ jobs:
             exit 1
           fi
           grep -q '/tests/test_client.py$' sdist.txt
+          grep -q '/docs/getting-started.md$' sdist.txt
