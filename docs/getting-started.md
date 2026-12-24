@@ -65,7 +65,7 @@ and isn't ready:
 ```
 adb devices: ABCD1234
 selected device: ABCD1234
-adb forward: set f982678d tcp:1907 -> ...
+adb forward: set ABCD1234 tcp:1907 -> ...
 renef_server ping: no response (not started)
 session: none
 ```

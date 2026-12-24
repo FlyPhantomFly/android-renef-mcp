@@ -18,7 +18,7 @@ see.
   "Lua executed" can't fool it.
 - **Quiet detection for unmarked replies.** Commands that aren't `exec`
   (`events`, `rpc`, `memdump`, status pings) have no marker; the client reads
-  until the stream goes **quiet** for a short interval (0.2–0.6s depending on the
+  until the stream goes **quiet** for a short interval (0.2–1.0s depending on the
   command) or a total cap is reached.
 - **Timeouts never resend.** If a command doesn't complete within its cap, the
   client reports a timeout but **does not resend** — the script may still be
@@ -161,7 +161,7 @@ The **trust chain** for the download path: CI builds the binaries from the exact
 Renef commit pinned in `renef_mcp/BINARIES_PIN`, attaches them to the matching
 GitHub release with a `SHA256SUMS.txt`, and `deploy` verifies the downloaded
 tarball against that sum before pushing anything. Verified binaries are cached
-under `~/.cache/android-renef-mcp/<version>/`, so later deploys are instant.
+under `~/.cache/android-renef-mcp/v<version>/`, so later deploys are instant.
 
 ## Environment and multiple devices
 

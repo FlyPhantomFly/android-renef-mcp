@@ -77,8 +77,10 @@ protection while you work and should be put back afterward.
 
 The script didn't finish within `timeout`. It may **still be running** in the
 target, and it is **never sent twice**. The next command waits for the target to
-free up and will tell you it's still busy. Raise `timeout` (up to 600s) for
-genuinely slow work like a full-process `renef_mem_scan`.
+free up and will tell you it's still busy. Raise `timeout` for genuinely slow
+work — up to 600s for `renef_exec`/`renef_rpc`/`renef_load_script`, or a scoped
+`renef_mem_scan(..., module=...)`; a full-process scan (no `module`) caps lower,
+at 120s.
 
 ## "connection lost" / the session closed itself
 

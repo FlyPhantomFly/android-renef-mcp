@@ -153,7 +153,7 @@ renef_revert("libc.so", "0x90fb0")                   # back to normal
 
 ```
 renef_mem_read("0x774de70000", size=64)              # hexdump, up to 4096 bytes
-renef_mem_read_value("0x7fff0000", size=4, signed=true)
+renef_mem_read_value("0x7fff0000", size=4, signed=True)
 renef_mem_read_string("0x7fff0010", max_len=128)
 renef_mem_write("0x7fff0000", "deadbeef")            # raw bytes
 renef_mem_write_value("0x7fff0000", 42, size=4)      # integer, verified
