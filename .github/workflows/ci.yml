@@ -64,7 +64,7 @@ jobs:
           tar tzf dist/*.tar.gz > sdist.txt
           grep -q '^renef_mcp/docs/lua-api.md$' wheel.txt
           grep -q '^renef_mcp/BINARIES_PIN$' wheel.txt
-          test "$(grep -c '^renef_mcp/scripts/.*\.lua$' wheel.txt)" -eq 19
+          test "$(grep -c '^renef_mcp/scripts/.*\.lua$' wheel.txt)" -eq 26
           if grep -E '/(\.opencode|\.claude|\.github|reports)/' sdist.txt; then
             echo "sdist contains development-only files" >&2
             exit 1
