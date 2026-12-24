@@ -32,7 +32,7 @@ completion marker. The other differences are packaging and tool surface:
 |---|---|---|
 | Packaging | ~120 KB Python wheel (stdlib + `mcp`) | ~59 MB unpacked; ships Linux, macOS and Android binaries |
 | Device binaries | downloaded from this repo's pinned, CI-built release assets and SHA256-verified | bundled in the package |
-| Tool surface | 39 focused tools | 47 tools (broader catalog) |
+| Tool surface | 49 focused tools | 47 tools (broader catalog) |
 
 Upstream's bundled binaries are convenient offline, but they make the package
 much larger and couple each release to a binary set. This package keeps the
@@ -44,7 +44,7 @@ script library and the SSL-pinning knowledge base here are adapted from
 [ahmeth4n/renef-mcp](https://github.com/ahmeth4n/renef-mcp) (MIT) and the
 Renef examples (Apache-2.0), credited in their sections below.
 
-## Tools (39)
+## Tools (49)
 
 **Status and discovery** (no target needed)
 
@@ -65,9 +65,10 @@ Renef examples (Apache-2.0), credited in their sections below.
 **Session**
 
 - `renef_attach(pid)` — inject the agent into a running process
-- `renef_spawn(package)` — spawn an app gated at startup (ptrace pause) and
-  inject the agent. The first exec auto-resumes it, or call `renef_resume`
-  without a script
+- `renef_spawn(package, hold)` — spawn an app gated at startup (ptrace pause)
+  and inject the agent. The first exec auto-resumes it, or call `renef_resume`
+  without a script. With `hold=true` the gate stays shut until `renef_resume`,
+  so you can install every hook before any app code runs
 - `renef_resume()` — resume a spawn-gated process
 - `renef_disconnect()` — close the session; the target keeps running, and so
   do its hooks until the next attach/spawn or a server stop
@@ -79,6 +80,9 @@ Renef examples (Apache-2.0), credited in their sections below.
   up to 600s) is how long to wait for the script to finish. Syntax errors come
   back as errors with the parser's message
 - `renef_load_script(path, timeout)` — run a Lua file from the host machine
+- `renef_rpc(expression, timeout)` — evaluate one Lua expression and get back a
+  single JSON line, instead of parsing `print()` text. Good for reading a value:
+  `renef_rpc("Module.find('libc.so')")`
 
 **Memory**
 
@@ -93,6 +97,11 @@ Renef examples (Apache-2.0), credited in their sections below.
   `"0xffffffffffffffff"`
 - `renef_mem_patch(addr, hex_bytes)` — like `mem_write` but via `Memory.patch`,
   which handles `mprotect` itself, so read-only code pages are fair game
+- `renef_memory_map(filter)` — the target's memory ranges (start-end, size,
+  perms, path) from `Process.enumerateRanges`; `filter` substring-matches the path
+- `renef_memdump(pid, start, size)` — read another process's memory over
+  `/proc/<pid>/mem` with **no injection and no attach** (server-only). Omit
+  `start` to list that pid's map first
 
 **Modules**
 
@@ -100,6 +109,10 @@ Renef examples (Apache-2.0), credited in their sections below.
   addresses
 - `renef_module_exports(name, filter, limit)` / `renef_module_symbols(name, filter, limit)`
 - `renef_sections(lib)` — ELF sections of a loaded library
+- `renef_find_export(lib, pattern)` — exported symbols by glob (`pthread_*`),
+  with offset and absolute address
+- `renef_disassemble(addr, count)` — disassemble instructions at an absolute
+  address (`Module.disassemble`)
 - `renef_framework_detect()` — flags Flutter, React Native, Unity, Xamarin or
   Cordova by their characteristic libraries
 - `renef_hook_generate(lib, symbol_or_offset)` — server-generated Lua hook
@@ -107,10 +120,14 @@ Renef examples (Apache-2.0), credited in their sections below.
 
 **Hooks**
 
-- `renef_hook_native(lib, offset, on_enter, on_leave, caller)` — trampoline hook
-  by default; pass `caller="libtarget.so"` for the PLT/GOT backend. Callbacks
-  are Lua statements over `args[0..7]` (onEnter) and `retval` (onLeave). Find
-  offsets with `renef_module_exports` first
+- `renef_hook_native(lib, offset, on_enter, on_leave, caller, async_hook)` —
+  trampoline hook by default; pass `caller="libtarget.so"` for the PLT/GOT
+  backend. Callbacks are Lua statements over `args[0..7]` (onEnter) and `retval`
+  (onLeave). Find offsets with `renef_module_exports` first. `async_hook=true`
+  runs `onEnter` off the hot path (observe-only) for very hot functions
+- `renef_replace(lib, offset, body)` / `renef_revert(lib, offset)` — replace a
+  native function wholesale (`Interceptor.replace`); the body's return becomes
+  the result. `renef_revert` also undoes a native `renef_hook_native`
 - `renef_hook_java(class_name, method, signature, on_enter, on_leave)` — ART method
   hook. Classes in slash form (`com/example/Class`), JNI signatures. `args[0]`
   is the ArtMethod pointer, `args[1]` is `this`, `args[2..]` are the parameters,
@@ -128,6 +145,13 @@ Renef examples (Apache-2.0), credited in their sections below.
   session (other session tools wait), capped at 60s, and shows nothing if the
   app does nothing. Output from a hook your own script triggers comes back in
   that `renef_exec` reply instead
+- `renef_events(wait_ms)` — collect buffered hook/trace output *without* holding
+  a watch window; poll it between other calls
+- `renef_trace_syscalls(names, category, seconds)` — trace syscalls (by name, or
+  a `file`/`network`/`memory`/`process`/`ipc` category), watch for a window, then
+  stop
+- `renef_java_classes(filter, limit)` — list loaded Java classes, filtered in the
+  target (an app can have tens of thousands)
 
 **Diagnostics**
 
@@ -135,9 +159,11 @@ Renef examples (Apache-2.0), credited in their sections below.
 
 **Script library** (vendored from [ahmeth4n/renef-mcp](https://github.com/ahmeth4n/renef-mcp), MIT, and the Renef examples, Apache-2.0; both licenses ship in `renef_mcp/scripts/`)
 
-- `renef_list_scripts()` — 19 bundled examples: hook demos, tracing, working
-  bypasses like `flutter_ssl`, `ssl_unpin` and `root_bypass`, plus
-  `java_hook_engine_test` for the ART hook engine
+- `renef_list_scripts()` — 26 bundled examples: hook demos, tracing, working
+  bypasses like `flutter_ssl`, `ssl_unpin` and `root_bypass`, the upstream
+  recipe templates (`ssl_pinning_bypass`, `root_emulator_bypass`,
+  `root_frida_detection_bypass`, `java_reflection_dump`, `taint_filter`,
+  `engine_capture`), `crypto_hooks`, and `java_hook_engine_test`
 - `renef_get_script(name)` — the Lua source, ready for `renef_load_script`
 
 **Technique knowledge base** (vendored from ahmeth4n/renef-mcp, MIT)
@@ -152,6 +178,12 @@ Lua API reference of the pinned Renef version. It ships with the package
 (`renef_mcp/docs/lua-api.md`), so no Renef checkout is needed. There's also a
 `renef_expert(task)` prompt that keeps agents from accidentally writing Frida
 code.
+
+Every tool carries an MCP annotation: read-only tools (status, listings, memory
+reads, disassembly) are marked `readOnlyHint`, and ones that change the target or
+device (writes, hooks, `Interceptor.replace`, server lifecycle) `destructiveHint`,
+so a client can auto-approve the safe ones. The server runs on both `mcp` 1.x and
+`mcp` 2.x (`mcp` 2.x needs Python 3.11+).
 
 ## Usage
 

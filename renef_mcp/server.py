@@ -6,8 +6,14 @@ Architecture notes (important for maintenance):
   and at most one attached target, all serialized by a lock.
 - Tools are plain functions that block on adb and sockets. `tool()` below runs
   each one in a worker thread so the event loop keeps answering pings,
-  cancellation and status while a watch or scan is running.
+  cancellation and status while a watch or scan is running. `tool()` also carries
+  the read-only/destructive MCP annotation and, on mcp 2.x, wraps a tool's own
+  error text in ToolError so it still reaches the client.
+- Runs on mcp 1.x (FastMCP) and 2.x (MCPServer); the import and ToolError are
+  resolved with a try/except. Tests cover both via tests/mcpcompat.py.
 - `exec` replies end at a completion marker the client adds; see client.py.
+  Most higher-level tools are built over exec with correct Lua; a few use the
+  raw server commands events/rpc/memdump (see client.py).
 - Module helpers are implemented over exec with correct Lua (the upstream C
   binding's Module.list wrapper is broken: it ipairs-iterates a string).
 """
@@ -20,7 +26,13 @@ from pathlib import Path
 from typing import Union
 
 import anyio.to_thread
-from mcp.server.fastmcp import FastMCP
+try:  # mcp 2.x renamed FastMCP to MCPServer; the decorator API is unchanged.
+    from mcp.server.mcpserver import MCPServer as FastMCP
+    from mcp.server.mcpserver.exceptions import ToolError
+except ImportError:  # mcp 1.x
+    from mcp.server.fastmcp import FastMCP  # type: ignore[no-redef]
+    from mcp.server.fastmcp.exceptions import ToolError  # type: ignore[no-redef]
+from mcp.types import ToolAnnotations
 
 from renef_mcp import adb, config
 from renef_mcp import scripts as renef_scripts
@@ -45,18 +57,38 @@ mcp = FastMCP(
 )
 
 
-def tool():
+def tool(read_only: bool = False, destructive: bool = False):
     """Register a blocking function as a tool that runs in a worker thread.
+
+    read_only/destructive become MCP tool annotations (ToolAnnotations), so a
+    client can auto-approve safe calls. read_only marks a call that only observes
+    (status, listing, reading memory); destructive marks one that changes the
+    target or the device (writes, hooks, server lifecycle). The default is
+    neither: a call with side effects that are not destructive.
 
     Returns the original function, so tools can call each other directly.
     """
+    annotations = None
+    if read_only or destructive:
+        annotations = ToolAnnotations(
+            readOnlyHint=read_only or None,
+            destructiveHint=destructive or None,
+        )
+
     def register(fn):
         @functools.wraps(fn)
         async def run(*args, **kwargs):
-            return await anyio.to_thread.run_sync(
-                functools.partial(fn, *args, **kwargs), abandon_on_cancel=True)
+            try:
+                return await anyio.to_thread.run_sync(
+                    functools.partial(fn, *args, **kwargs), abandon_on_cancel=True)
+            except ToolError:
+                raise
+            except Exception as e:
+                # mcp 2.x shows the client only "Error executing tool <name>" for
+                # anything but ToolError; these messages tell the agent what to do.
+                raise ToolError(str(e)) from e
 
-        mcp.tool()(run)
+        mcp.tool(annotations=annotations)(run)
         return fn
 
     return register
@@ -106,6 +138,34 @@ def _hexdump(data: bytes, base: int) -> str:
         ascii_part = "".join(chr(b) if 32 <= b < 127 else "." for b in row)
         lines.append(f"0x{base + off:016x}  {hex_part}  |{ascii_part}|")
     return "\n".join(lines)
+
+
+def _format_memdump(raw: str, base: int) -> str:
+    """Turn passive-memdump `SEG OK start=.. len=.. hex=..` lines into a hexdump.
+
+    Non-SEG lines (MANIFEST, errors, END) are kept as-is above the dump so a
+    partial or failed read is still legible.
+    """
+    chunks: dict[int, bytes] = {}
+    notes = []
+    for ln in raw.splitlines():
+        ln = ln.strip()
+        if ln.startswith("SEG OK"):
+            fields = dict(
+                part.split("=", 1) for part in ln.split() if "=" in part
+            )
+            try:
+                off = int(fields.get("start", "0x0"), 16)
+                chunks[off] = bytes.fromhex(fields.get("hex", ""))
+            except ValueError:
+                notes.append(ln)
+        elif ln.startswith(("MEMDUMP_ERROR", "SEG ERR")):
+            notes.append(ln)
+    if not chunks:
+        return raw.strip() or "(no data read)"
+    data = b"".join(chunks[o] for o in sorted(chunks))
+    dump = _hexdump(data, base)
+    return ("\n".join(notes) + "\n" + dump) if notes else dump
 
 
 def _is_offset(value: str) -> bool:
@@ -203,14 +263,14 @@ def _status_text() -> str:
     return "\n".join(lines)
 
 
-@tool()
+@tool(read_only=True)
 def renef_status() -> str:
     """Check the whole chain: adb device, adb port forward, renef_server reachability
     (ping/pong), and active target session. Start here."""
     return _status_text()
 
 
-@tool()
+@tool(read_only=True)
 def renef_list_apps(third_party_only: bool = False) -> str:
     """List installed packages on the device (via adb, no session needed).
     Set third_party_only=true to skip system packages."""
@@ -220,7 +280,7 @@ def renef_list_apps(third_party_only: bool = False) -> str:
     return _truncate(f"{len(pkgs)} packages:\n" + "\n".join(pkgs))
 
 
-@tool()
+@tool(read_only=True)
 def renef_list_processes() -> str:
     """List running userland processes (pid + name) on the device, for renef_attach."""
     procs = adb.list_processes()
@@ -364,7 +424,7 @@ def _server_pid() -> str:
     return adb.device_adb("shell", "pidof renef_server || true").strip()
 
 
-@tool()
+@tool(destructive=True)
 def renef_server_deploy(source: str = "auto") -> str:
     """Push the built renef_server + libagent.so to the device, set permissions
     and the SELinux context the agent needs, and verify by md5.
@@ -435,7 +495,7 @@ def renef_server_deploy(source: str = "auto") -> str:
     return "\n".join(results)
 
 
-@tool()
+@tool(destructive=True)
 def renef_server_start() -> str:
     """Start renef_server on the device as root (idempotent) and set up the adb
     port forward. Verifies with a ping."""
@@ -460,7 +520,7 @@ def renef_server_start() -> str:
     return f"renef_server started (pid {pid}, {status}); {forward}"
 
 
-@tool()
+@tool(destructive=True)
 def renef_server_stop() -> str:
     """Stop renef_server on the device (kill as root). Closes the current session."""
     pid = _server_pid()
@@ -479,7 +539,7 @@ def renef_server_stop() -> str:
     return f"renef_server (pid {pid}) stopped; session closed"
 
 
-@tool()
+@tool(destructive=True)
 def renef_server_restart() -> str:
     """Restart renef_server on the device (stop, then start with port forward).
     Closes the current session: attach or spawn again afterwards."""
@@ -489,7 +549,7 @@ def renef_server_restart() -> str:
     return stopped + "\n" + renef_server_start()
 
 
-@tool()
+@tool(read_only=True)
 def renef_server_logs(lines: int = 60) -> str:
     """Tail the renef_server log from the device (last <lines> lines, default 60)."""
     lines = max(1, min(int(lines), 500))
@@ -512,7 +572,7 @@ def renef_server_logs(lines: int = 60) -> str:
 # session tools
 # ---------------------------------------------------------------------------
 
-@tool()
+@tool(destructive=True)
 def renef_attach(pid: int) -> str:
     """Attach to a running process and inject the renef agent.
     If attach is accepted but the agent never answers (Failed to connect to agent)
@@ -543,19 +603,28 @@ def _attach(pid: int) -> str:
     return f"attached to pid {new_pid}. Use renef_exec to run Lua in it."
 
 
-@tool()
-def renef_spawn(package: str) -> str:
+@tool(destructive=True)
+def renef_spawn(package: str, hold: bool = False) -> str:
     """Spawn an app by package name, gated at startup (ptrace pause), inject the agent.
     The first renef_exec auto-resumes the gated process; renef_resume resumes it
-    without running a script."""
+    without running a script.
+    hold=true keeps the gate closed until renef_resume, so several renef_exec /
+    renef_hook_* calls can run against the still-paused process (e.g. install all
+    hooks before any app code runs). Nothing resumes it but renef_resume."""
     package = package.strip()
     if not package:
         raise ValueError("package must not be empty")
     try:
-        new_pid = MANAGER.spawn(package)
+        new_pid = MANAGER.spawn(package, hold=hold)
     except (RenefError, OSError):
         MANAGER.disconnect()
         raise
+    if hold:
+        return (
+            f"spawned {package} (pid {new_pid}, gated and held at startup). "
+            "Run renef_exec / renef_hook_* against the paused process, then "
+            "renef_resume to let it run. renef_exec will NOT auto-resume while held."
+        )
     return (
         f"spawned {package} (pid {new_pid}, gated at startup). "
         "Run renef_exec to deliver a script; it auto-resumes the process. "
@@ -615,7 +684,7 @@ def renef_load_script(path: str, timeout: float = 60.0) -> str:
 # memory tools
 # ---------------------------------------------------------------------------
 
-@tool()
+@tool(read_only=True)
 def renef_mem_scan(pattern: str, module: str = "", timeout: float = 60.0) -> str:
     """Scan memory for a hex pattern. Prefer module="libfoo.so": it uses Lua
     Memory.search and supports spaces and ?? wildcards (e.g. "CA FE ?? BE").
@@ -633,7 +702,7 @@ def renef_mem_scan(pattern: str, module: str = "", timeout: float = 60.0) -> str
     return _truncate(raw.strip() or "(no matches)")
 
 
-@tool()
+@tool(read_only=True)
 def renef_mem_read(addr: str, size: int = 64) -> str:
     """Read bytes from target memory and return a hexdump. addr accepts decimal or 0x-hex.
     size is capped at 4096 bytes."""
@@ -665,7 +734,7 @@ def _mem_read_impl(address: int, size: int) -> str:
     return _hexdump(data[:size], address)
 
 
-@tool()
+@tool(read_only=True)
 def renef_mem_read_value(addr: str, size: int = 4, signed: bool = False) -> str:
     """Read an integer from target memory. size: 1, 2, 4 or 8 bytes (unsigned unless signed=true)."""
     _require_session()
@@ -690,7 +759,7 @@ def renef_mem_read_value(addr: str, size: int = 4, signed: bool = False) -> str:
     return f"{addr} ({size}B) = {value} (0x{raw:x})"
 
 
-@tool()
+@tool(read_only=True)
 def renef_mem_read_string(addr: str, max_len: int = 256) -> str:
     """Read a NUL-terminated C string from target memory."""
     _require_session()
@@ -705,7 +774,7 @@ def renef_mem_read_string(addr: str, max_len: int = 256) -> str:
     return out
 
 
-@tool()
+@tool(destructive=True)
 def renef_mem_write(addr: str, hex_bytes: str) -> str:
     """Write raw bytes to target memory. hex_bytes: hex string, spaces allowed, e.g. "1F 20 03 D5"."""
     _require_session()
@@ -729,7 +798,7 @@ def renef_mem_write(addr: str, hex_bytes: str) -> str:
     return f"wrote {len(data)} bytes at {addr}"
 
 
-@tool()
+@tool(destructive=True)
 def renef_mem_write_value(addr: str, value: Union[int, str], size: int = 4) -> str:
     """Write an integer to target memory. size: 1, 2, 4 or 8 bytes.
     value is unsigned; pass values above 2^53 as a string ("0xffffffffffffffff"),
@@ -760,7 +829,7 @@ def renef_mem_write_value(addr: str, value: Union[int, str], size: int = 4) -> s
     return f"wrote {value} (0x{value:x}) as {size}B at {addr} (verified)"
 
 
-@tool()
+@tool(destructive=True)
 def renef_mem_patch(addr: str, hex_bytes: str) -> str:
     """Write raw bytes to target memory using Memory.patch, which handles
     mprotect internally (works on read-only code pages that renef_mem_write
@@ -790,7 +859,7 @@ def renef_mem_patch(addr: str, hex_bytes: str) -> str:
 # module tools
 # ---------------------------------------------------------------------------
 
-@tool()
+@tool(read_only=True)
 def renef_module_list() -> str:
     """List loaded modules/libraries in the target process (base address, name, path)."""
     _require_session()
@@ -807,7 +876,7 @@ def renef_module_list() -> str:
     )
 
 
-@tool()
+@tool(read_only=True)
 def renef_module_find(name: str) -> str:
     """Get the base address of a loaded module, e.g. renef_module_find("libc.so")."""
     _require_session()
@@ -821,7 +890,7 @@ def renef_module_find(name: str) -> str:
     return f"{name} base = 0x{base:x}"
 
 
-@tool()
+@tool(read_only=True)
 def renef_module_exports(name: str, filter: str = "", limit: int = 200) -> str:
     """List exported symbols of a module. Use filter to substring-match names, limit to cap output."""
     _require_session()
@@ -835,7 +904,7 @@ def renef_module_exports(name: str, filter: str = "", limit: int = 200) -> str:
     return _format_symbols(items, filter, int(limit))
 
 
-@tool()
+@tool(read_only=True)
 def renef_module_symbols(name: str, filter: str = "", limit: int = 200) -> str:
     """List all symbols (including non-exported) of a module. filter/limit as in renef_module_exports."""
     _require_session()
@@ -849,14 +918,102 @@ def renef_module_symbols(name: str, filter: str = "", limit: int = 200) -> str:
     return _format_symbols(items, filter, int(limit))
 
 
-@tool()
+@tool(read_only=True)
+def renef_find_export(lib: str, pattern: str) -> str:
+    """Find exported symbols of a module by glob pattern (Module.findExportByName).
+    pattern uses * and ? wildcards; no wildcard means an exact name. Returns each
+    match with its offset and absolute address, e.g.
+    renef_find_export("libc.so", "pthread_*")."""
+    _require_session()
+    lua = (
+        f"local base = Module.find({quote(lib.strip())}); "
+        f"local r = Module.findExportByName({quote(lib.strip())}, {quote(pattern.strip())}); "
+        "if not r or #r == 0 then print('__NONE__') else "
+        "for _, e in ipairs(r) do "
+        "print(string.format('0x%x  %s  (0x%x)', e.offset, e.name, (base or 0) + e.offset)) "
+        "end end"
+    )
+    out = _run_lua(lua, total_cap=20.0)
+    if "__NONE__" in out:
+        return f"no export of {lib!r} matches {pattern!r}"
+    return _truncate(out)
+
+
+@tool(read_only=True)
+def renef_disassemble(addr: str, count: int = 16) -> str:
+    """Disassemble instructions at an absolute address (Module.disassemble).
+    addr is absolute (use renef_module_find + offset, or a hooked address).
+    count is capped at 256 here (1024 in the agent). Returns address, bytes size,
+    mnemonic and operands per instruction."""
+    _require_session()
+    address = _to_int(addr, "addr")
+    count = max(1, min(int(count), 256))
+    lua = (
+        f"local ins = Module.disassemble(0x{address:x}, {count}); "
+        "if not ins then print('__NONE__') else "
+        "for _, i in ipairs(ins) do "
+        "print(string.format('0x%x  %-8s %s', i.address, i.mnemonic, i.op_str)) "
+        "end end"
+    )
+    out = _run_lua(lua, total_cap=20.0)
+    if "__NONE__" in out:
+        return f"could not disassemble at {addr} (unreadable or not mapped)"
+    return _truncate(out)
+
+
+@tool(read_only=True)
+def renef_memory_map(filter: str = "") -> str:
+    """List the target's memory ranges (Process.enumerateRanges): start-end, size,
+    perms and the mapped path. filter substring-matches the path (e.g. "libc").
+    Use it to find where a library is mapped and which pages are writable/exec."""
+    _require_session()
+    lua = (
+        "local r = Process.enumerateRanges(); "
+        "if not r then print('__NONE__') else "
+        "for _, m in ipairs(r) do "
+        "print(string.format('0x%x-0x%x %6dK %s %s', m.start, m['end'], "
+        "math.floor(m.size/1024), m.perms, tostring(m.path or ''))) end end"
+    )
+    out = _run_lua(lua, total_cap=30.0)
+    if "__NONE__" in out:
+        return "(no ranges)"
+    lines = out.splitlines()
+    if filter.strip():
+        f = filter.strip().lower()
+        lines = [ln for ln in lines if f in ln.lower()]
+    return _truncate("\n".join(lines) or f"(no range matches {filter!r})")
+
+
+@tool(read_only=True)
+def renef_memdump(pid: int, start: str = "", size: int = 0) -> str:
+    """Passively read another process's memory over /proc/<pid>/mem, with NO
+    injection and no attach (needs only renef_server running as root).
+    With no start: list that pid's memory map (to find ranges). With start+size:
+    return a hexdump of that range (size capped at 1 MiB). pid comes from
+    renef_list_processes."""
+    pid = int(pid)
+    if pid <= 0:
+        raise ValueError("pid must be positive")
+    if not str(start).strip():
+        raw = MANAGER.call(lambda c: c.memdump(pid, "--maps"))
+        return _truncate(str(raw) or "(no maps)")
+    begin = _to_int(start, "start")
+    size = int(size)
+    if not (0 < size <= 1024 * 1024):
+        raise ValueError("size must be 1..1048576 bytes")
+    spec = f"{begin:x}-{begin + size:x}"
+    raw = str(MANAGER.call(lambda c: c.memdump(pid, spec)))
+    return _truncate(_format_memdump(raw, begin))
+
+
+@tool(read_only=True)
 def renef_sections(lib: str) -> str:
     """List ELF sections of a loaded library (upstream `sec` command)."""
     _require_session()
     return _truncate(str(MANAGER.with_target(lambda c: c.sections(lib))))
 
 
-@tool()
+@tool(read_only=True)
 def renef_hook_generate(lib: str, symbol_or_offset: str = "") -> str:
     """Generate a ready-to-run Lua hook template (upstream `hookgen` command).
     With an exported symbol it resolves the offset first (needs a session):
@@ -882,7 +1039,7 @@ def renef_hook_generate(lib: str, symbol_or_offset: str = "") -> str:
     return _truncate(str(MANAGER.with_target(lambda c: c.hookgen(lib, selector))))
 
 
-@tool()
+@tool(read_only=True)
 def renef_framework_detect() -> str:
     """Detect the app framework (Flutter, React Native, Unity, Xamarin,
     Cordova/Ionic) by checking for its characteristic libraries. Needs a session."""
@@ -921,7 +1078,8 @@ end
 # hook tools
 # ---------------------------------------------------------------------------
 
-def _callback_table(on_enter: str, on_leave: str, caller: str = "") -> str:
+def _callback_table(on_enter: str, on_leave: str, caller: str = "",
+                    async_: bool = False) -> str:
     """Lua table for hook(). The newline before `end` keeps a trailing `--`
     comment in a callback from swallowing it."""
     fields = []
@@ -931,12 +1089,14 @@ def _callback_table(on_enter: str, on_leave: str, caller: str = "") -> str:
         fields.append(f"onLeave = function(retval) {on_leave}\nend")
     if caller.strip():
         fields.append(f"caller = {quote(caller.strip())}")
+    if async_:
+        fields.append("async = true")
     return "{ " + ", ".join(fields) + " }"
 
 
-@tool()
+@tool(destructive=True)
 def renef_hook_native(lib: str, offset: str, on_enter: str = "", on_leave: str = "",
-                      caller: str = "") -> str:
+                      caller: str = "", async_hook: bool = False) -> str:
     """Install a native hook at offset (from library base) in lib, e.g. renef_hook_native("libc.so", "0x1234",
     on_enter="print('fopen path:', Memory.readString(args[0]))").
     Callbacks are Lua statement strings using args[0..7] (onEnter) / retval (onLeave).
@@ -944,19 +1104,25 @@ def renef_hook_native(lib: str, offset: str, on_enter: str = "", on_leave: str =
     caller selects the upstream PLT/GOT backend (e.g. caller="libtarget.so");
     omit it for a trampoline hook. There is no separate hook_type: upstream
     ignores the old --hook= argument and auto-selects from caller.
-    The agent's own calls never trigger hooks, but a print in a hook on a very hot
-    function (malloc, read, clock_gettime) slows the app and floods the output:
-    filter inside the callback, or install it through renef_exec with
-    hook(lib, offset, {async = true, onEnter = ...}) to run the callback off the hot path."""
+    The agent's own calls never trigger hooks. On a very hot function (malloc,
+    read, clock_gettime) a printing hook still slows the app and floods output:
+    filter inside the callback, or set async_hook=true so onEnter runs later on
+    an agent thread (observe-only, no on_leave, no changing args)."""
     _require_session()
     address = _to_int(offset, "offset")
-    lua = f"hook({quote(lib.strip())}, 0x{address:x}, {_callback_table(on_enter, on_leave, caller)})"
+    if async_hook and on_leave.strip():
+        raise ValueError("async_hook runs onEnter off the hot path and cannot use on_leave")
+    table = _callback_table(on_enter, on_leave, caller, async_=async_hook)
+    lua = f"hook({quote(lib.strip())}, 0x{address:x}, {table})"
     _run_lua(lua, total_cap=15.0)
-    suffix = f" (caller={caller.strip()})" if caller.strip() else ""
+    bits = [f"caller={caller.strip()}"] if caller.strip() else []
+    if async_hook:
+        bits.append("async")
+    suffix = f" ({', '.join(bits)})" if bits else ""
     return f"native hook installed at {lib}+{offset}{suffix}"
 
 
-@tool()
+@tool(destructive=True)
 def renef_hook_java(class_name: str, method: str, signature: str, on_enter: str = "", on_leave: str = "") -> str:
     """Install a Java method hook. class_name in JNI slash format (e.g. "com/example/Class"),
     signature in JNI format (e.g. "(Ljava/lang/String;)Z").
@@ -973,6 +1139,127 @@ def renef_hook_java(class_name: str, method: str, signature: str, on_enter: str 
     )
     _run_lua(lua, total_cap=15.0)
     return f"java hook installed: {class_name}.{method} {signature}"
+
+
+@tool(destructive=True)
+def renef_replace(lib: str, offset: str, body: str) -> str:
+    """Replace a native function entirely (Interceptor.replace). body is the Lua
+    body of function(args) ... end; its return value becomes the function's
+    result (number, boolean, or nil=0). Example: body="return 1" to force a
+    check to pass. Undo with renef_revert. To call the original from inside,
+    use NativeFunction on its address. Offset is from the library base."""
+    _require_session()
+    address = _to_int(offset, "offset")
+    if not body.strip():
+        raise ValueError("body must not be empty (e.g. body='return 1')")
+    lua = (
+        f"Interceptor.replace({quote(lib.strip())}, 0x{address:x}, "
+        f"function(args) {body}\nend)"
+    )
+    _run_lua(lua, total_cap=15.0)
+    return f"replaced {lib}+{offset} (revert with renef_revert)"
+
+
+@tool(destructive=True)
+def renef_revert(lib: str, offset: str) -> str:
+    """Undo a renef_replace or a native renef_hook_native at a function
+    (Interceptor.revert). Offset is from the library base."""
+    _require_session()
+    address = _to_int(offset, "offset")
+    lua = f"Interceptor.revert({quote(lib.strip())}, 0x{address:x}); print('reverted')"
+    out = _run_lua(lua, total_cap=15.0)
+    return f"reverted {lib}+{offset}" if "reverted" in out else _truncate(out)
+
+
+@tool(destructive=True)
+def renef_trace_syscalls(names: str = "", category: str = "", seconds: float = 5.0) -> str:
+    """Trace syscalls and collect what fires within a time window.
+    Give either names (comma/space separated, e.g. "openat,connect") or a
+    category ("file", "network", "memory", "process" or "ipc"). The target is
+    exercised from outside (adb or by hand) during the window. Installs the
+    trace, watches for `seconds` (capped at 60), then stops tracing."""
+    _require_session()
+    seconds = max(0.5, min(float(seconds), 60.0))
+    cat = category.strip().lower()
+    wanted = [n for n in re.split(r"[,\s]+", names.strip()) if n]
+    if cat and wanted:
+        raise ValueError("give names or category, not both")
+    if cat:
+        if cat not in ("file", "network", "memory", "process", "ipc"):
+            raise ValueError("category must be file, network, memory, process or ipc")
+        install = f"Syscall.trace{{category = {quote(cat)}}}"
+    elif wanted:
+        for n in wanted:
+            if not re.fullmatch(r"[A-Za-z0-9_]+", n):
+                raise ValueError(f"invalid syscall name {n!r}")
+        args = ", ".join(quote(n) for n in wanted)
+        install = f"Syscall.trace({args})"
+    else:
+        raise ValueError("give at least one syscall name, or a category")
+    # Collect via the buffered `events` command rather than streaming `watch`:
+    # in legacy mode a flooding category trace never desyncs a bounded
+    # request/response, and rpc keeps install/stop replies clean (event output
+    # is held in the agent buffer, never appended to a command reply).
+    def _trace(client) -> tuple[str, str]:
+        reply = client.rpc(install, timeout=15.0)
+        m = re.search(r'"value"\s*:\s*([0-9]+)', reply)
+        count = f"{m.group(1)} syscalls armed" if m else "armed"
+        collected: list[str] = []
+        end = time.monotonic() + seconds
+        while True:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                break
+            chunk = client.events(wait_ms=int(min(remaining, 1.0) * 1000))
+            if chunk:
+                collected.append(chunk)
+        tail = client.events(wait_ms=0)
+        if tail:
+            collected.append(tail)
+        try:
+            client.rpc("Syscall.stop()", timeout=15.0)
+        except RenefError:
+            pass
+        return count, "\n".join(collected).strip()
+
+    installed, out = MANAGER.with_target(_trace)
+    header = f"traced ({installed}); stopped after {seconds:g}s"
+    return _truncate(f"{header}\n{out}" if out else f"{header}\n(no syscalls seen in the window)")
+
+
+@tool(read_only=True)
+def renef_java_classes(filter: str = "", limit: int = 200) -> str:
+    """List loaded Java classes (Java.enumerateLoadedClasses). An app can have
+    tens of thousands, so pass a filter substring (e.g. "okhttp") and a limit.
+    Class names come back in dotted form; use slashes when hooking."""
+    _require_session()
+    flt = filter.strip().lower()
+    cap = max(1, min(int(limit), 2000))
+    # Filter and cap inside the agent so huge class lists never cross the wire.
+    lua = (
+        "local n, shown = 0, 0; "
+        f"local flt = {quote(flt)}; local cap = {cap}; "
+        "local cs = Java.enumerateLoadedClasses(); "
+        "if not cs then print('__NONE__') else "
+        "for _, c in ipairs(cs) do "
+        "if flt == '' or string.find(string.lower(c), flt, 1, true) then "
+        "n = n + 1; if shown < cap then shown = shown + 1; print(c) end end end; "
+        "print(string.format('__COUNT__ %d %d', n, shown)) end"
+    )
+    out = _run_lua(lua, total_cap=60.0)
+    if "__NONE__" in out:
+        return "(no loaded classes reported)"
+    lines = out.splitlines()
+    summary = next((ln for ln in lines if ln.startswith("__COUNT__")), "")
+    names = [ln for ln in lines if not ln.startswith("__COUNT__")]
+    total = shown = len(names)
+    m = re.match(r"__COUNT__ (\d+) (\d+)", summary)
+    if m:
+        total, shown = int(m.group(1)), int(m.group(2))
+    head = f"{total} class(es) match {filter!r}" if flt else f"{total} loaded class(es)"
+    if shown < total:
+        head += f" (showing {shown}; raise limit or narrow the filter)"
+    return _truncate(head + ":\n" + "\n".join(names) if names else head)
 
 
 @tool()
@@ -1001,7 +1288,7 @@ end
     return _truncate(_run_lua(lua, total_cap=15.0))
 
 
-@tool()
+@tool(read_only=True)
 def renef_list_hooks() -> str:
     """List active native hooks in the target process. Upstream's registry is
     native-only: Java hooks (renef_hook_java) do not appear here and cannot be
@@ -1016,7 +1303,7 @@ def renef_list_hooks() -> str:
     return _truncate(out or "(no active native hooks)")
 
 
-@tool()
+@tool(destructive=True)
 def renef_unhook(hook_id: str) -> str:
     """Remove a native hook by id (from renef_list_hooks), or "all" to remove every
     native hook. Java hooks cannot be removed individually; they go away on the
@@ -1060,7 +1347,7 @@ def _unhook(s: str) -> str:
     return f"hook #{hid} removed" + (f" ({out})" if out else "")
 
 
-@tool()
+@tool(read_only=True)
 def renef_watch(seconds: float = 5.0) -> str:
     """Collect hook output for a time window. Install hooks first
     (renef_hook_native / renef_hook_java), then call this to capture their prints.
@@ -1078,29 +1365,57 @@ def renef_watch(seconds: float = 5.0) -> str:
     return _truncate(text or f"(no hook output within {seconds}s)")
 
 
-@tool()
+@tool(read_only=True)
 def renef_backtrace() -> str:
     """Print the current thread call stack in the target process (useful inside hook debugging)."""
     _require_session()
     return _truncate(_run_lua("print(Thread.backtrace())"))
 
 
+@tool(read_only=True)
+def renef_events(wait_ms: int = 0) -> str:
+    """Collect hook/trace output buffered since the last command, WITHOUT holding
+    an exclusive watch window (upstream `events`). wait_ms waits up to that long
+    for the first output (0 = only what is already queued; capped at 30000).
+    Use this to poll hooks between other tool calls; use renef_watch for a
+    dedicated capture window."""
+    _require_session()
+    wait = max(0, min(int(wait_ms), 30000))
+    out = str(MANAGER.with_target(lambda c: c.events(wait))).strip()
+    return _truncate(out or "(no buffered output)")
+
+
+@tool()
+def renef_rpc(expression: str, timeout: float = 30.0) -> str:
+    """Evaluate ONE Lua expression and get back a single JSON line (upstream
+    `rpc`), instead of parsing free-form print() output. Good for reading a
+    value out of the target: renef_rpc("Module.find('libc.so')") or
+    renef_rpc("Java.use('a/b/C'):call('m','()Z')"). Must be a single expression
+    (no statements/newlines); use renef_exec for scripts. timeout is 1-600s."""
+    _require_session()
+    limit = clamp_timeout(timeout)
+    raw = str(MANAGER.with_target(lambda c: c.rpc(expression, timeout=limit)))
+    return _truncate(raw)
+
+
 # ---------------------------------------------------------------------------
 # script library (vendored from ahmeth4n/renef-mcp, MIT)
 # ---------------------------------------------------------------------------
 
-@tool()
+@tool(read_only=True)
 def renef_list_scripts() -> str:
-    """List the bundled Renef Lua example scripts (hook demos, tracing,
-    flutter_ssl / ssl_unpin / root_bypass bypasses). Load one with renef_get_script
-    + renef_load_script, or paste into renef_exec."""
+    """List the bundled Renef Lua example scripts: hook/trace demos, the
+    flutter_ssl / ssl_unpin / root_bypass bypasses, the upstream recipe templates
+    (ssl_pinning_bypass, root_emulator_bypass, root_frida_detection_bypass,
+    java_reflection_dump, taint_filter, engine_capture) and crypto_hooks. Load one
+    with renef_get_script + renef_load_script, or paste into renef_exec."""
     names = renef_scripts.list_scripts()
     if not names:
         return "(no bundled scripts)"
     return f"{len(names)} scripts:\n" + "\n".join(names)
 
 
-@tool()
+@tool(read_only=True)
 def renef_get_script(name: str) -> str:
     """Return the Lua source of a bundled script (see renef_list_scripts), e.g.
     renef_get_script("flutter_ssl")."""
@@ -1115,7 +1430,7 @@ def renef_get_script(name: str) -> str:
 # technique documentation (vendored from ahmeth4n/renef-mcp, MIT)
 # ---------------------------------------------------------------------------
 
-@tool()
+@tool(read_only=True)
 def renef_technique_list() -> str:
     """List available technique knowledge bases and their platforms
     (e.g. ssl_pinning: android_native, flutter, react_native, unity, xamarin, cordova_ionic)."""
@@ -1126,7 +1441,7 @@ def renef_technique_list() -> str:
     return "technique categories:\n" + "\n".join(lines)
 
 
-@tool()
+@tool(read_only=True)
 def renef_technique(category: str = "ssl_pinning", platform: str = "android") -> str:
     """Return the assembled technique guide for a platform, e.g.
     renef_technique("ssl_pinning", "flutter") or platform="react_native"/"unity"/"xamarin"."""

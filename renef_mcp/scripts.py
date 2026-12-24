@@ -1,12 +1,15 @@
 """Vendored Lua script library for renef-mcp.
 
-Scripts come from ahmeth4n/renef-mcp (MIT) and the upstream Renef examples
-(Apache-2.0, license in scripts/LICENSE-APACHE-2.0.txt). They are small,
-self-contained Renef Lua examples: hook demos, hexdump, syscall tracing,
-ready-made bypasses (flutter_ssl, ssl_unpin, root_bypass), and
+Scripts come from ahmeth4n/renef-mcp (MIT) and the upstream Renef examples and
+recipes (Apache-2.0, license in scripts/LICENSE-APACHE-2.0.txt). They are
+self-contained Renef Lua: hook demos, hexdump, syscall tracing, ready-made
+bypasses (flutter_ssl, ssl_unpin, root_bypass), the upstream recipe templates
+(ssl_pinning_bypass, root_emulator_bypass, root_frida_detection_bypass,
+java_reflection_dump, taint_filter, engine_capture), crypto_hooks, and
 java_hook_engine_test for the ART hook engine. They are exposed to agents
 through the renef_list_scripts / renef_get_script tools, mirroring the frida
-script library pattern in android-re-mcp.
+script library pattern in android-re-mcp. The same files live in the repo's
+scripts/examples/ (dev copy); keep the two in sync.
 """
 
 from __future__ import annotations

@@ -25,6 +25,20 @@ def run(responder, fn):
         clock.stop()
 
 
+def reply_once(data: bytes):
+    """A Responder that yields *data* once, then end-of-input (timeouts)."""
+    return Responder(lambda nonce, cmd: data)
+
+
+def _catch(fn):
+    """Run fn and return the exception it raises (for asserting on it)."""
+    try:
+        fn()
+        return None
+    except Exception as e:  # noqa: BLE001
+        return e
+
+
 class ValidatePackageTests(unittest.TestCase):
     def test_valid(self):
         self.assertEqual(validate_package(" com.example.app "), "com.example.app")
@@ -186,6 +200,66 @@ class SpawnTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 c.spawn("com.foo;id")
         self.assertFalse(c.connected())
+
+    def test_spawn_hold_adds_hold_flag(self):
+        c, pid = run(Responder(b"OK 7\n"),
+                     lambda c: c.spawn("com.example.app", hold=True))
+        self.assertEqual(pid, 7)
+        self.assertIn(b"spawn com.example.app --pause --hold\n", c._sock.sent)
+
+
+class EventsRpcTests(unittest.TestCase):
+    def test_events_returns_buffered_lines_without_marker(self):
+        c, out = run(Responder(b"[event] {\"a\":1}\nopen /x\n"),
+                     lambda c: c.events(500))
+        self.assertIn("[event]", out)
+        self.assertIn("open /x", out)
+        self.assertIn(b"events 500\n", c._sock.sent)
+
+    def test_events_wait_ms_clamped(self):
+        c, out = run(Responder(), lambda c: c.events(999999))
+        self.assertIn(b"events 30000\n", c._sock.sent)
+
+    def test_rpc_returns_json_line(self):
+        c, out = run(Responder(b'{"__rpc_call":true,"ok":true,"value":42}\n'),
+                     lambda c: c.rpc("1+41"))
+        self.assertIn('"value":42', out)
+        self.assertIn(b"rpc 1+41\n", c._sock.sent)
+
+    def test_rpc_strips_newlines_from_expression(self):
+        c, out = run(Responder(b'{"ok":true}\n'),
+                     lambda c: c.rpc("a\nb"))
+        self.assertIn(b"rpc a b\n", c._sock.sent)
+
+    def test_rpc_empty_expression_rejected(self):
+        c = RenefClient()
+        with self.assertRaises(ValueError):
+            c.rpc("   ")
+
+    def test_rpc_no_reply_sets_resync(self):
+        c, exc = run(Responder(), lambda c: _catch(lambda: c.rpc("x", timeout=2)))
+        self.assertIsInstance(exc, RenefError)
+        self.assertTrue(c._needs_resync)
+
+
+class MemdumpTests(unittest.TestCase):
+    def test_maps_reads_until_end(self):
+        reply = b"MEMDUMP_MAPS pid=9 ...\n7000-8000 r-xp lib.so\nMEMDUMP_END\n"
+        c, out = run(Responder(reply), lambda c: c.memdump(9, "--maps"))
+        self.assertIn("MEMDUMP_END", out)
+        self.assertIn("lib.so", out)
+        self.assertIn(b"memdump 9 --maps\n", c._sock.sent)
+
+    def test_range_reads_segments(self):
+        reply = b"MEMDUMP_MANIFEST pid=9 ...\nSEG OK start=0x0 len=4 hex=deadbeef\nMEMDUMP_END\n"
+        c, out = run(reply_once(reply), lambda c: c.memdump(9, "1000-1004"))
+        self.assertIn("SEG OK", out)
+        self.assertIn(b"memdump 9 1000-1004\n", c._sock.sent)
+
+    def test_bad_pid_rejected(self):
+        c = RenefClient()
+        with self.assertRaises(ValueError):
+            c.memdump(0, "--maps")
 
 
 class MemscanTests(unittest.TestCase):

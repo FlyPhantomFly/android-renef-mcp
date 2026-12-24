@@ -9,7 +9,7 @@ from renef_mcp import scripts, server, techniques
 class ScriptLibraryTests(unittest.TestCase):
     def test_all_bundled_scripts_present(self):
         names = scripts.list_scripts()
-        self.assertEqual(len(names), 19)
+        self.assertEqual(len(names), 26)
         self.assertIn("flutter_ssl", names)
         self.assertIn("root_bypass", names)
         self.assertIn("java_hook_engine_test", names)

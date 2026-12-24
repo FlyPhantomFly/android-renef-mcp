@@ -9,7 +9,9 @@ A review is a judgment about whether the change is correct, safe, tested, and co
 
 ## Standing facts about this repo
 
-- stdio MCP server (`FastMCP("renef")`), 39 tools, one `renef_*` namespace. Tools are registered with `tool()`, which runs them in worker threads.
+- stdio MCP server (`FastMCP("renef")`), 49 tools, one `renef_*` namespace. Tools are registered with `tool()`, which runs them in worker threads.
+- Runs on `mcp` 1.x and 2.x: `server.py` imports `FastMCP`/`MCPServer` and `ToolError` with a try/except, and the `tool()` decorator re-raises non-`ToolError` exceptions as `ToolError` (2.x hides other messages). Tests use `tests/mcpcompat.py`; CI runs the suite under both majors.
+- Each `@tool()` carries a read-only or destructive annotation (or neither for arbitrary side effects like `renef_exec`).
 - One single-client text-protocol connection to `renef_server` on the device (adb forward tcp:1907). The client holds the connection for the whole process; everything is serialized by `SessionManager`'s RLock.
 - Host-side code is stdlib + `mcp`; no runtime dependency on the device binaries. Binaries are optionally downloaded from this repo's release assets and SHA256-verified.
 - Offline tests in `tests/` are tracked and run in CI (`.github/workflows/ci.yml`, Python 3.10–3.14). The device suites (`test_e2e.py`, Frida_Labs harness) and `reports/` are gitignored. Skills are committed under `.opencode/skills/`, with a relative symlink per skill in `.claude/skills/`. Edit the `.opencode` copy. The published wheel contains only `renef_mcp/`; the sdist include list is in `pyproject.toml`.

@@ -40,9 +40,9 @@ For each workaround in `client.py`, check whether the upstream reason still exis
 ## 3. Update together
 
 1. `renef_mcp/BINARIES_PIN`: full 40-character commit.
-2. Scripts: copy changed files to **both** `renef_mcp/scripts/` and `scripts/examples/`, unmodified. Check with `diff -rq renef_mcp/scripts scripts/examples`; only `LICENSE` may differ. New Renef examples are Apache-2.0.
+2. Scripts: copy changed files to **both** `renef_mcp/scripts/` and `scripts/examples/`, unmodified. The two dirs mirror each other; check with `diff -rq renef_mcp/scripts scripts/examples` (only `LICENSE` may differ). New Renef examples/recipes are Apache-2.0. Update the script count in the README and `test_data.py`.
 3. Tool descriptions, server instructions and `renef_expert` in `server.py`, and `renef_mcp/docs/lua-api.md`.
-4. README: tool and script counts, limits, comparison table. Check claims about renef-mcp against its published package.
+4. README: tool and script counts (currently 49 tools, 26 scripts), limits, comparison table. Check claims about renef-mcp against its published package.
 5. Skills: `renef-instrumentation` for API changes, `renef-protocol-audit` for protocol changes.
 6. `Solution_*.md`: each embeds its `.lua` file verbatim. Change both.
 7. Version, only for a release: `pyproject.toml`, the fallback in `renef_mcp/__init__.py`, and the project entry in `uv.lock`. Binaries are fetched by package version, so a new pin has no effect for users until a new version is released.

@@ -6,7 +6,7 @@ import time
 import unittest
 from unittest import mock
 
-from mcp.shared.memory import create_connected_server_and_client_session
+from mcpcompat import is_error, memory_session
 
 from renef_mcp import server
 
@@ -21,21 +21,23 @@ class ToolThreadTests(unittest.TestCase):
             return "done"
 
         async def scenario():
-            async with create_connected_server_and_client_session(server.mcp._mcp_server) as s:
+            async with memory_session(server.mcp) as s:
                 with mock.patch.object(server.MANAGER, "is_active", return_value=True), \
                      mock.patch.object(server.MANAGER, "with_target", side_effect=slow_watch):
                     call = asyncio.create_task(s.call_tool("renef_watch", {"seconds": 1}))
                     while not started.is_set():
                         await asyncio.sleep(0.01)
+                    # Any cheap request shows the event loop is free. (mcp 2.x
+                    # clients in the newer protocol mode no longer send ping.)
                     t0 = time.monotonic()
-                    await s.send_ping()
+                    await s.list_tools()
                     ping_time = time.monotonic() - t0
                     result = await call
                 return ping_time, result
 
         ping_time, result = asyncio.run(scenario())
         self.assertLess(ping_time, 0.5)
-        self.assertFalse(result.isError)
+        self.assertFalse(is_error(result))
 
     def test_tools_stay_callable_directly(self):
         with mock.patch.object(server, "_status_text", return_value="ok"):
@@ -68,3 +70,17 @@ class SessionLockTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ToolErrorTests(unittest.TestCase):
+    def test_error_message_reaches_the_client(self):
+        # mcp 2.x hides the text of any exception that is not a ToolError.
+        async def scenario():
+            async with memory_session(server.mcp) as s:
+                with mock.patch.object(server.MANAGER, "is_active", return_value=False):
+                    return await s.call_tool("renef_exec", {"lua": "print(1)"})
+
+        result = asyncio.run(scenario())
+        self.assertTrue(is_error(result))
+        text = "\n".join(getattr(c, "text", "") for c in result.content)
+        self.assertIn("Error executing tool renef_exec: No active target", text)

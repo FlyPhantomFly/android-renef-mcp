@@ -57,7 +57,8 @@ This skill checks the wire-level assumptions that were learned the hard way. Eve
 ### Content / docs
 
 17. Vendored Lua scripts and technique docs keep their upstream license attribution (MIT for ahmeth4n scripts, Apache-2.0 for Renef examples); their loaders reject path traversal (`Path(name).stem`).
-18. README tool count matches `tools/list`; tool descriptions match actual behavior; gotchas live in tool descriptions, not the README.
+18. README tool count matches `tools/list` (49); tool descriptions match actual behavior; gotchas live in tool descriptions, not the README.
+19. `events`/`rpc` read over legacy quiet detection; passive `memdump` reads until `MEMDUMP_END`/`MEMDUMP_ERROR`. A timeout on any of them sets `_needs_resync`.
 
 ## Method
 

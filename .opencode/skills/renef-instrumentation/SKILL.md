@@ -42,6 +42,15 @@ The first `renef_exec` or `renef_load_script` after a spawn resumes the app. Hoo
 | `Process.enumerateRanges` | `Process.enumerateRanges()` |
 | `send(obj)` | `send(table)`, which prints one `[event] {json}` line |
 
+Many of these have a dedicated tool, so you rarely hand-write the Lua:
+`renef_find_export`, `renef_disassemble`, `renef_memory_map` (attached target) or
+`renef_memdump` (any pid, no injection), `renef_replace` / `renef_revert`,
+`renef_trace_syscalls`, `renef_java_classes`, and `renef_rpc` for a single value
+as JSON. `renef_events` polls buffered hook output without holding a watch
+window; `renef_spawn(hold=true)` keeps the process paused across several calls;
+`renef_hook_native(async_hook=true)` runs `onEnter` off a hot path. Drop to
+`renef_exec` only for logic these do not cover.
+
 Details that cause most failures:
 
 - `hook` takes an **offset from the library base**. `NativeFunction`, `Module.disassemble` and `Memory.*` take **absolute addresses**: `Module.find(lib) + offset`.
@@ -80,4 +89,4 @@ After a crash or timeout, check that the app is still alive before trusting late
 
 ## 6. Clean up
 
-`renef_unhook("all")` removes native hooks. Java hooks stay until the next attach or spawn, or a server stop; `renef_disconnect` alone leaves every hook running in the app. Finish with `renef_disconnect`, and stop the server if you started it. In the report, give the app version, library name and build ID with every offset.
+`renef_unhook("all")` removes native hooks, and `renef_revert(lib, offset)` undoes a `renef_replace` or a single native hook. Java hooks stay until the next attach or spawn, or a server stop; `renef_disconnect` alone leaves every hook running in the app. Finish with `renef_disconnect`, and stop the server if you started it. In the report, give the app version, library name and build ID with every offset.

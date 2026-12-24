@@ -36,6 +36,11 @@ jobs:
       - name: Unit tests
         run: uv run python -m unittest discover -s tests -p "test_*.py" -v
 
+      # Python 3.11+ resolves mcp 2.x; keep the 1.x line covered as well.
+      - name: Unit tests with mcp 1.x
+        if: matrix.python != '3.10'
+        run: uv run --with "mcp<2" python -m unittest discover -s tests -p "test_*.py"
+
   package:
     name: Build and inspect the package
     runs-on: ubuntu-latest

@@ -317,11 +317,14 @@ class RenefClient:
         self._needs_resync = False
         return int(pid)
 
-    def spawn(self, package: str) -> int:
+    def spawn(self, package: str, hold: bool = False) -> int:
         package = validate_package(package)
         # --pause is the upstream gate: the main thread is ptrace-stopped after
-        # the agent is injected.  The first exec (or renef_resume) resumes it.
-        resp = self._command(f"spawn {package} --pause",
+        # the agent is injected.  Without --hold the first exec (or renef_resume)
+        # resumes it; with --hold only an explicit resume opens the gate, so
+        # several scripts can run against the paused process first.
+        cmd = f"spawn {package} --pause" + (" --hold" if hold else "")
+        resp = self._command(cmd,
                              quiet_seconds=0.6, total_cap=90.0, first_line_fast=True)
         first = resp.strip().splitlines()[0] if resp.strip() else ""
         pid = 0
@@ -531,6 +534,70 @@ class RenefClient:
             cmd += " " + self._safe_token(symbol_or_offset, "symbol_or_offset")
         raw = self._command(cmd, quiet_seconds=1.0, total_cap=30.0, resync=True)
         return raw.strip()
+
+    # -- events / rpc (upstream 0.4.0 commands) --------------------------------
+
+    def events(self, wait_ms: int = 0) -> str:
+        """Upstream `events`: hand over hook/trace output buffered since the last
+        command, without entering (blocking) watch mode.  Waits up to wait_ms for
+        the first bytes (0 = only what is already queued)."""
+        wait_ms = max(0, min(int(wait_ms), 30000))
+        raw = self._command(f"events {wait_ms}", quiet_seconds=0.3,
+                            total_cap=wait_ms / 1000.0 + 10.0, resync=True)
+        return "\n".join(
+            ln for ln in raw.splitlines()
+            if ln.strip() and not ln.startswith(MARK_OK)
+        ).strip("\n")
+
+    def rpc(self, expr: str, timeout: float = 30.0) -> str:
+        """Upstream `rpc`: evaluate one Lua expression and get back a single JSON
+        line (`{"__rpc_call":true,"ok":...}`), instead of free-form exec output."""
+        expr = expr.replace("\n", " ").replace("\r", " ").strip()
+        if not expr:
+            raise ValueError("rpc expression is empty")
+        raw = self._command(f"rpc {expr}", quiet_seconds=0.4,
+                            total_cap=timeout, resync=True)
+        text = raw.strip()
+        if not text:
+            self._needs_resync = True
+            raise RenefError(
+                f"rpc returned nothing within {timeout:g}s; the expression may still be "
+                "running. Use renef_exec for long-running code."
+            )
+        return text
+
+    def memdump(self, pid: int, spec: str) -> str:
+        """Upstream passive `memdump`: read another process over /proc/<pid>/mem,
+        without injecting anything.  `spec` is "--maps" or "<start>-<end>" in hex.
+        Returns the server's lines up to MEMDUMP_END / MEMDUMP_ERROR."""
+        pid = int(pid)
+        if pid <= 0:
+            raise ValueError("pid must be positive")
+        return self._read_until_sentinel(
+            f"memdump {pid} {spec}", ("MEMDUMP_END", "MEMDUMP_ERROR"), total_cap=60.0)
+
+    def _read_until_sentinel(self, cmd: str, sentinels: tuple[str, ...],
+                             total_cap: float) -> str:
+        """Send cmd, read until a line starts with one of *sentinels* or the cap."""
+        if self._needs_resync:
+            self._resync_agent()
+        self._send(cmd)
+        buf = bytearray()
+        start = time.monotonic()
+        done = False
+        while not done and time.monotonic() - start <= total_cap:
+            data = self._recv()
+            if data is None:
+                continue
+            buf += data
+            tail = bytes(buf[-512:]).decode(errors="replace")
+            done = any(
+                ln.startswith(sentinels)
+                for ln in tail.splitlines()[-4:]
+            ) and buf.endswith(b"\n")
+        if not done:
+            self._needs_resync = True
+        return buf.decode(errors="replace").strip("\n")
 
     # -- watch ------------------------------------------------------------------
 

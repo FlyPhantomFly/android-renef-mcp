@@ -97,7 +97,7 @@ class SessionManager:
             self._last_action = f"attach {pid}"
             return new_pid
 
-    def spawn(self, package: str) -> int:
+    def spawn(self, package: str, hold: bool = False) -> int:
         # Validate before _reset_client(): a bad package must not drop a live
         # session (the server is never touched).
         package = validate_package(package)
@@ -105,13 +105,13 @@ class SessionManager:
             self._reset_client()
             client = self.client()
             try:
-                new_pid = client.spawn(package)
+                new_pid = client.spawn(package, hold=hold)
             except (RenefError, OSError):
                 # A validation error (ValueError) happens before the server is
                 # touched and must not tear down a healthy active session.
                 self._reset_client()
                 raise
-            self._last_action = f"spawn {package} (gated)"
+            self._last_action = f"spawn {package} (gated{', held' if hold else ''})"
             return new_pid
 
     def disconnect(self) -> None:

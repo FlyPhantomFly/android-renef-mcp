@@ -163,6 +163,150 @@ class ToolValidationTests(unittest.TestCase):
             lua)
 
 
+class ExtensionToolTests(unittest.TestCase):
+    """Tools added for the E4-E11 extensions: Lua generation and validation."""
+
+    def setUp(self):
+        self.active = mock.patch.object(server.MANAGER, "is_active", return_value=True)
+        self.active.start()
+
+    def tearDown(self):
+        self.active.stop()
+
+    def _lua(self, call):
+        with mock.patch.object(server, "_run_lua", return_value="OK") as run, \
+             mock.patch.object(server.MANAGER, "with_target",
+                               side_effect=lambda fn: fn(object())):
+            call()
+        return run.call_args.args[0] if run.call_args else ""
+
+    def test_find_export_quotes_and_passes_pattern(self):
+        lua = self._lua(lambda: server.renef_find_export("libc.so", "pthread_*"))
+        self.assertIn('Module.findExportByName("libc.so", "pthread_*")', lua)
+
+    def test_disassemble_caps_count_and_uses_absolute_addr(self):
+        lua = self._lua(lambda: server.renef_disassemble("0x1000", 99999))
+        self.assertIn("Module.disassemble(0x1000, 256)", lua)
+
+    def test_memory_map_filters_by_path(self):
+        maps = "0x1-0x2 4K r-xp /system/lib/libc.so\n0x3-0x4 8K rw-p /data/app/x.so"
+        with mock.patch.object(server, "_run_lua", return_value=maps):
+            out = server.renef_memory_map(filter="libc")
+        self.assertIn("libc.so", out)
+        self.assertNotIn("x.so", out)
+
+    def test_replace_requires_body(self):
+        with self.assertRaises(ValueError):
+            server.renef_replace("libc.so", "0x10", "")
+
+    def test_replace_builds_interceptor_call(self):
+        lua = self._lua(lambda: server.renef_replace("libtarget.so", "0x2a", "return 1"))
+        self.assertIn("Interceptor.replace(\"libtarget.so\", 0x2a, function(args) return 1", lua)
+
+    def test_revert_builds_interceptor_call(self):
+        lua = self._lua(lambda: server.renef_revert("libtarget.so", "0x2a"))
+        self.assertIn("Interceptor.revert(\"libtarget.so\", 0x2a)", lua)
+
+    def test_hook_native_async_rejects_on_leave(self):
+        with self.assertRaises(ValueError):
+            server.renef_hook_native("libc.so", "0x1", on_enter="print(1)",
+                                     on_leave="return retval", async_hook=True)
+
+    def test_hook_native_async_sets_flag(self):
+        with mock.patch.object(server, "_run_lua", return_value="OK") as run:
+            server.renef_hook_native("libc.so", "0x1", on_enter="print(1)", async_hook=True)
+        self.assertIn("async = true", run.call_args.args[0])
+
+    def test_trace_syscalls_rejects_both_names_and_category(self):
+        with self.assertRaises(ValueError):
+            server.renef_trace_syscalls(names="openat", category="file")
+
+    def test_trace_syscalls_validates_names(self):
+        with self.assertRaises(ValueError):
+            server.renef_trace_syscalls(names="open;rm -rf")
+
+    def test_trace_syscalls_installs_watches_and_stops(self):
+        class FakeClient:
+            def __init__(self):
+                self.rpc_calls = []
+                self.sent_events = 0
+
+            def rpc(self, expr, timeout=30.0):
+                self.rpc_calls.append(expr)
+                return '{"__rpc_call":true,"ok":true,"value":2}'
+
+            def events(self, wait_ms=0):
+                self.sent_events += 1
+                return "[tid:1] openat(...)" if self.sent_events == 1 else ""
+
+        fake = FakeClient()
+        with mock.patch.object(server.MANAGER, "with_target",
+                               side_effect=lambda fn: fn(fake)):
+            out = server.renef_trace_syscalls(names="openat, connect", seconds=0.5)
+        self.assertIn('Syscall.trace("openat", "connect")', fake.rpc_calls[0])
+        self.assertEqual(fake.rpc_calls[-1], "Syscall.stop()")
+        self.assertIn("openat", out)
+        self.assertIn("2 syscalls armed", out)
+
+    def test_java_classes_filters_in_agent(self):
+        with mock.patch.object(server, "_run_lua",
+                               return_value="okhttp3.OkHttpClient\n__COUNT__ 1 1") as run:
+            out = server.renef_java_classes(filter="okhttp", limit=50)
+        self.assertIn("okhttp3.OkHttpClient", out)
+        self.assertIn('"okhttp"', run.call_args.args[0])
+
+    def test_memdump_range_formats_hexdump(self):
+        reply = "SEG OK start=0x0 len=4 hex=deadbeef\nMEMDUMP_END"
+        with mock.patch.object(server.MANAGER, "call", return_value=reply):
+            out = server.renef_memdump(1234, start="0x7000", size=4)
+        self.assertIn("de ad be ef", out)
+        self.assertIn("0x0000000000007000", out)
+
+    def test_memdump_without_start_lists_maps(self):
+        captured = {}
+
+        def fake_call(fn):
+            client = mock.Mock()
+            client.memdump.return_value = "MEMDUMP_MAPS\n7000-8000 lib\nMEMDUMP_END"
+            result = fn(client)
+            captured["spec"] = client.memdump.call_args.args
+            return result
+
+        with mock.patch.object(server.MANAGER, "call", side_effect=fake_call):
+            out = server.renef_memdump(1234)
+        self.assertIn("7000-8000", out)
+        self.assertEqual(captured["spec"], (1234, "--maps"))
+
+    def test_memdump_rejects_oversize(self):
+        with self.assertRaises(ValueError):
+            server.renef_memdump(1234, start="0x1000", size=99_999_999)
+
+    def test_rpc_passes_expression_through(self):
+        with mock.patch.object(server.MANAGER, "with_target", return_value='{"ok":true}'):
+            out = server.renef_rpc("1+1")
+        self.assertIn('"ok":true', out)
+
+
+class ToolAnnotationTests(unittest.TestCase):
+    def test_read_only_and_destructive_hints(self):
+        tools = server.mcp._tool_manager.list_tools()
+        by_name = {t.name: t for t in tools}
+
+        def ann(name, attr):
+            a = by_name[name].annotations
+            # mcp 1.x: readOnlyHint; mcp 2.x pydantic alias read_only_hint
+            d = a.model_dump(by_alias=True) if a else {}
+            return d.get(attr)
+
+        self.assertTrue(ann("renef_status", "readOnlyHint"))
+        self.assertTrue(ann("renef_disassemble", "readOnlyHint"))
+        self.assertTrue(ann("renef_hook_native", "destructiveHint"))
+        self.assertTrue(ann("renef_replace", "destructiveHint"))
+        self.assertTrue(ann("renef_server_stop", "destructiveHint"))
+        # exec has arbitrary side effects: neither hint.
+        self.assertFalse(ann("renef_exec", "readOnlyHint"))
+
+
 class StatusTests(unittest.TestCase):
     def test_status_ping_uses_raw_socket_without_connection(self):
         with mock.patch.object(server.adb, "device_serials", return_value=("serial",)), \

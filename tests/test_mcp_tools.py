@@ -8,6 +8,8 @@ import unittest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from mcpcompat import input_schema
+
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -29,23 +31,23 @@ class ToolRegistryTests(unittest.TestCase):
         cls.tools = asyncio.run(collect())
 
     def test_tool_count(self):
-        self.assertEqual(len(self.tools), 39)
+        self.assertEqual(len(self.tools), 49)
 
     def test_dead_hook_type_absent(self):
-        self.assertNotIn("hook_type", self.tools["renef_attach"].inputSchema["properties"])
-        self.assertNotIn("hook_type", self.tools["renef_spawn"].inputSchema["properties"])
+        self.assertNotIn("hook_type", input_schema(self.tools["renef_attach"])["properties"])
+        self.assertNotIn("hook_type", input_schema(self.tools["renef_spawn"])["properties"])
 
     def test_key_parameters_present(self):
-        self.assertIn("module", self.tools["renef_mem_scan"].inputSchema["properties"])
-        self.assertIn("caller", self.tools["renef_hook_native"].inputSchema["properties"])
-        self.assertIn("source", self.tools["renef_server_deploy"].inputSchema["properties"])
-        info = self.tools["renef_java_method_info"].inputSchema["properties"]
+        self.assertIn("module", input_schema(self.tools["renef_mem_scan"])["properties"])
+        self.assertIn("caller", input_schema(self.tools["renef_hook_native"])["properties"])
+        self.assertIn("source", input_schema(self.tools["renef_server_deploy"])["properties"])
+        info = input_schema(self.tools["renef_java_method_info"])["properties"]
         self.assertTrue({"class_name", "method", "signature"} <= set(info))
 
     def test_timeouts_exposed(self):
         for name in ("renef_exec", "renef_load_script", "renef_mem_scan"):
             with self.subTest(tool=name):
-                self.assertIn("timeout", self.tools[name].inputSchema["properties"])
+                self.assertIn("timeout", input_schema(self.tools[name])["properties"])
 
     def test_all_tools_have_descriptions(self):
         for name, tool in self.tools.items():
