@@ -37,7 +37,7 @@ include = [
     "renef_mcp/",
     "tests/helpers.py",
     "tests/test_*.py",
-    "scripts/",
+    "/scripts/",
     "README.md",
     "docs/",
     "LICENSE",
