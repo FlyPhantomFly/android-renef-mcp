@@ -350,6 +350,7 @@ so opencode and Claude Code read the same files. Edit the `.opencode` copy.
 | `renef-upstream-sync` | moving to a newer Renef and preparing a release |
 | `android-renef-mcp-code-review` | reviewing changes to this repo |
 | `renef-protocol-audit` | auditing the wire protocol, session and deploy code |
+| `renef-mcp-count-sync` | keeping stated tool and script counts right after a change |
 
 ## Planned integration
 

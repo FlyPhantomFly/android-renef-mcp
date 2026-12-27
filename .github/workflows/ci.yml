@@ -33,6 +33,9 @@ jobs:
       - name: Compile
         run: uv run python -m compileall -q renef_mcp
 
+      - name: Stated counts match the code
+        run: python3 .opencode/skills/renef-mcp-count-sync/scripts/check_counts.py --no-github
+
       - name: Unit tests
         run: uv run python -m unittest discover -s tests -p "test_*.py" -v
 
