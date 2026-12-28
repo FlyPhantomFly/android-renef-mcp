@@ -208,6 +208,10 @@ renef_trace_syscalls(category="file", seconds=5)
 renef_trace_syscalls(names="openat, connect", seconds=5)
 ```
 
+Prefer a few names over a whole category. In a busy app, a broad trace can crash
+the target, most often when it stops; the tool says so if that happens (see
+[Troubleshooting](troubleshooting.md)).
+
 ## Collect output: watch vs. events
 
 Hook and trace output is buffered on the device. Two ways to get it:

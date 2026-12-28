@@ -40,7 +40,7 @@ original line mode. The differences are packaging and tool surface:
 
 | | android-renef-mcp (this package) | renef-mcp 0.4.0 |
 |---|---|---|
-| Packaging | ~120 KB Python wheel (stdlib + `mcp`) | ~59 MB unpacked; ships Linux, macOS and Android binaries |
+| Packaging | ~165 KB Python wheel (stdlib + `mcp`) | ~59 MB unpacked; ships Linux, macOS and Android binaries |
 | Device binaries | downloaded from this repo's pinned, CI-built release assets and SHA256-verified | bundled in the package |
 | Tool surface | 50 focused tools | 47 tools (broader catalog) |
 
@@ -163,7 +163,7 @@ Renef examples (Apache-2.0), credited in their sections below.
   a watch window; poll it between other calls
 - `renef_trace_syscalls(names, category, seconds)` — trace syscalls (by name, or
   a `file`/`network`/`memory`/`process`/`ipc` category), watch for a window, then
-  stop
+  stop. Prefer a few names: a whole category can crash a busy app when it stops
 - `renef_java_classes(filter, limit)` — list loaded Java classes, filtered in the
   target (an app can have tens of thousands)
 

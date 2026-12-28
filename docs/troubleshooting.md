@@ -89,6 +89,14 @@ The server or the target went away, so the session was dropped. Attach or spawn
 again. Note that `renef_server_stop` and `renef_server_restart` close the session
 on purpose — that's expected, not a fault.
 
+## The app crashes during or after a syscall trace
+
+Tracing a busy category such as `file` can crash an app that makes those calls
+from many threads, usually at the moment the trace stops. This comes from the
+Renef agent, not from your script. `renef_trace_syscalls` reports that the trace
+could not be stopped; attach or spawn again. Tracing a few names
+(`names="openat, connect"`) instead of a category makes it less likely.
+
 ## A whole-process memory scan takes forever
 
 `renef_mem_scan` without a `module` is the upstream full-process scanner —

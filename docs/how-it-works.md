@@ -46,8 +46,8 @@ must be visible to the app — which is exactly what some root-hiding modules
 block (see [Troubleshooting](troubleshooting.md)).
 
 Nothing Frida-related is installed on the phone. The only two files pushed are
-`renef_server` and `libagent.so`, and they live in `/data/local/tmp`, which a
-reboot clears — hence you re-deploy after a reboot.
+`renef_server` and `libagent.so`, and they live in `/data/local/tmp`. They stay
+there across a reboot, but the server has to be started again.
 
 ## Renef, not Frida
 

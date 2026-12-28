@@ -74,8 +74,8 @@ session: none
 
 ## 4. Put the server on the phone and start it
 
-Two calls, once per phone (and again after a reboot, since `/data/local/tmp`
-does not survive one):
+Two calls. Deploy once per phone (and again after upgrading this package); start
+again after every reboot, since the files stay but the server does not:
 
 - **`renef_server_deploy()`** downloads the pinned `renef_server` and
   `libagent.so` (CI-built, checksum-verified), pushes them to the phone, and
