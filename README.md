@@ -34,16 +34,15 @@ reference.
 There is another MCP server for Renef,
 [ahmeth4n/renef-mcp](https://github.com/ahmeth4n/renef-mcp). Since its 0.4.0
 release it also talks to `renef_server` over a direct TCP connection instead of
-scraping the `renef>` CLI prompt. The two speak to the same server, but not in
-the same mode: renef-mcp uses the framed requests (`@req`/`@done`) added in
-Renef 0.4.0, while this package still uses the original line mode with its own
-completion marker. The other differences are packaging and tool surface:
+scraping the `renef>` CLI prompt. Both use the framed requests (`@req`/`@done`)
+added in Renef 0.4.0; this package also still works with an older server, in the
+original line mode. The differences are packaging and tool surface:
 
 | | android-renef-mcp (this package) | renef-mcp 0.4.0 |
 |---|---|---|
 | Packaging | ~120 KB Python wheel (stdlib + `mcp`) | ~59 MB unpacked; ships Linux, macOS and Android binaries |
 | Device binaries | downloaded from this repo's pinned, CI-built release assets and SHA256-verified | bundled in the package |
-| Tool surface | 49 focused tools | 47 tools (broader catalog) |
+| Tool surface | 50 focused tools | 47 tools (broader catalog) |
 
 Upstream's bundled binaries are convenient offline, but they make the package
 much larger and couple each release to a binary set. This package keeps the
@@ -55,7 +54,7 @@ script library and the SSL-pinning knowledge base here are adapted from
 [ahmeth4n/renef-mcp](https://github.com/ahmeth4n/renef-mcp) (MIT) and the
 Renef examples (Apache-2.0), credited in their sections below.
 
-## Tools (49)
+## Tools (50)
 
 **Status and discovery** (no target needed)
 
@@ -102,6 +101,10 @@ Renef examples (Apache-2.0), credited in their sections below.
 - `renef_mem_read_value(addr, size, signed)` — integer read, 1/2/4/8 bytes,
   unsigned unless `signed=true`
 - `renef_mem_read_string(addr, max_len)` — NUL-terminated C string
+- `renef_pointer_chain(base, offsets, size)` — follow a chain of pointers in one
+  call and dump what is at its end: `renef_pointer_chain("libfoo.so+0x1234",
+  ["0x10", "0x8"])` ends at `[[libfoo.so+0x1234] + 0x10] + 0x8`. Shows each step;
+  a null or bad pointer is reported instead of crashing the app
 - `renef_mem_write(addr, hex_bytes)` — write raw bytes
 - `renef_mem_write_value(addr, value, size)` — write an integer, verified by
   reading it back. Pass values above 2^53 as a string such as

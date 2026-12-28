@@ -88,3 +88,65 @@ def lua_error(message: str):
     def part(nonce, cmd):
         return f"✗ Lua error [{nonce}] {message}\n".encode()
     return part
+
+
+class FramedServer:
+    """Socket stand-in that answers framed requests by the rules of framing.h.
+
+    ``handler(command)`` returns the bytes the command writes, or None for a
+    command that does not finish: its reply goes out with ``release()``.
+    ``chunk`` is how many bytes one recv() returns.
+    """
+
+    def __init__(self, handler, chunk: int = 65536) -> None:
+        self.handler = handler
+        self.chunk = chunk
+        self.commands: list[str] = []
+        self.out = bytearray()
+        self.stuck: int | None = None
+        self.closed = False
+
+    def setsockopt(self, *args) -> None:
+        pass
+
+    def settimeout(self, *args) -> None:
+        pass
+
+    def sendall(self, data: bytes) -> None:
+        m = re.match(rb"@req (\d+) (\d+)\n", data)
+        if m is None:  # any byte ends watch mode
+            self.release(b"")
+            return
+        payload = data[m.end():]
+        assert len(payload) == int(m.group(2)), "wrong length in the request header"
+        cmd = payload.decode().rstrip("\n")
+        self.commands.append(cmd)
+        if cmd == "ping":
+            reply = b"pong\n"
+        else:
+            reply = self.handler(cmd)
+        if reply is None:
+            self.stuck = int(m.group(1))
+        else:
+            self.out += reply + b"\x1e@done " + m.group(1) + b"\n"
+
+    def release(self, late: bytes) -> None:
+        """The stuck command writes *late* and ends, ahead of what came after it."""
+        self.out[:0] = late + b"\x1e@done %d ev=3\n" % self.stuck
+        self.stuck = None
+
+    def recv(self, size: int) -> bytes:
+        if not self.out:
+            raise socket.timeout()
+        data = bytes(self.out[:self.chunk])
+        del self.out[:self.chunk]
+        return data
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def lua_done(cmd: str, output: str = "") -> bytes:
+    """What an exec command writes when its script completes."""
+    nonce = re.search(r"\[([0-9a-f]{8})\]", cmd).group(1)
+    return output.encode() + marker(nonce) + b"OK\n"

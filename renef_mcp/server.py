@@ -23,7 +23,7 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Union
+from typing import Optional, Union
 
 import anyio.to_thread
 try:  # mcp 2.x renamed FastMCP to MCPServer; the decorator API is unchanged.
@@ -255,6 +255,9 @@ def _status_text() -> str:
                 try:
                     out = _run_lua("print('alive ' .. OS.getpid())", total_cap=10.0)
                     lines.append(f"{label} eval-check: {out}")
+                    waiting = MANAGER.call(lambda c: c.pending_events)
+                    if waiting:
+                        lines.append(f"hook output waiting: {waiting} line(s), read with renef_events")
                 except Exception as e:  # noqa: BLE001
                     lines.append(f"{label} but eval failed: {e}")
     else:
@@ -712,9 +715,31 @@ def renef_mem_read(addr: str, size: int = 64) -> str:
     return _mem_read_impl(address, size)
 
 
+# Memory.read* dereferences any address it is given, and a bad one kills the app.
+# readable(addr, size) says how many bytes from addr on can be read, up to size.
+# The top byte of a pointer is a tag (heap pointers have one) and not in the map.
+_READABLE_LUA = """
+local ranges = Process.enumerateRanges() or {}
+local function untag(a) return a & 0x00ffffffffffffff end
+local function readable(addr, size)
+  local first = untag(addr)
+  local p = first
+  for _, r in ipairs(ranges) do
+    if p >= r.start and p < r['end'] then
+      if r.perms:sub(1, 1) ~= 'r' then break end
+      p = r['end']
+      if p - first >= size then return size end
+    end
+  end
+  return p - first
+end
+"""
+
+
 def _mem_read_impl(address: int, size: int) -> str:
     is_err, text = MANAGER.exec(
-        "local data = Memory.read("
+        _READABLE_LUA +
+        f"local data = readable(0x{address:x}, {size}) == {size} and Memory.read("
         f"0x{address:x}, {size}); "
         "if not data then print('__MEMFAIL__') else "
         "local hex = ''; for i = 1, #data do hex = hex .. string.format('%02x', string.byte(data, i)) end; "
@@ -742,11 +767,15 @@ def renef_mem_read_value(addr: str, size: int = 4, signed: bool = False) -> str:
     size = int(size)
     if size not in (1, 2, 4, 8):
         raise ValueError("size must be 1, 2, 4 or 8")
-    lua = f"local v = Memory.readU{size * 8}(0x{address:x}); print(v or '__NIL__')"
+    lua = (
+        _READABLE_LUA +
+        f"local v = readable(0x{address:x}, {size}) == {size} and "
+        f"Memory.readU{size * 8}(0x{address:x}); print(v or '__NIL__')"
+    )
     out = _run_lua(lua, total_cap=10.0)
     val_s = out.strip().splitlines()[-1] if out.strip() else "__NIL__"
     if "__NIL__" in val_s:
-        raise RenefError(f"could not read {size}B at 0x{address:x}")
+        raise RenefError(f"could not read {size}B at 0x{address:x} (unmapped or protected?)")
     try:
         value = int(val_s)
     except ValueError as e:
@@ -766,12 +795,96 @@ def renef_mem_read_string(addr: str, max_len: int = 256) -> str:
     address = _to_int(addr, "addr")
     max_len = max(1, min(int(max_len), 65536))
     out = _run_lua(
-        f"local s = Memory.readString(0x{address:x}, {max_len}); if s then print(s) else print('__NIL__') end",
+        _READABLE_LUA +
+        f"local n = readable(0x{address:x}, {max_len}); "
+        f"local s = n > 0 and Memory.readString(0x{address:x}, n); if s then print(s) else print('__NIL__') end",
         total_cap=10.0,
     )
     if "__NIL__" in out:
-        raise RenefError(f"could not read string at 0x{address:x}")
+        raise RenefError(f"could not read string at 0x{address:x} (unmapped or protected?)")
     return out
+
+
+_POINTER_CHAIN_LUA = _READABLE_LUA + """
+local module, start, offsets, size = %s
+local function where(addr)
+  local a, first = untag(addr), {}
+  for _, r in ipairs(ranges) do
+    if r.path and r.path:sub(1, 1) == '/' and not first[r.path] then first[r.path] = r.start end
+    if a >= r.start and a < r['end'] then
+      if not r.path or r.path == '' then return '' end
+      if r.path:sub(1, 1) ~= '/' then return '  ' .. r.path end
+      return string.format('  %%s+0x%%x', r.path:match('[^/]*$'), a - first[r.path])
+    end
+  end
+  return ''
+end
+local addr = start
+if module then
+  local base = Module.find(module)
+  if not base then print('FAIL module ' .. module .. ' is not loaded'); return end
+  addr = base + start
+end
+if #offsets == 0 then offsets = {0} end
+for _, offset in ipairs(offsets) do
+  if readable(addr, 8) < 8 then
+    print(string.format('FAIL cannot read a pointer at 0x%%x', addr)); return
+  end
+  local value = Memory.readU64(addr)
+  print(string.format('0x%%x%%s -> 0x%%x', addr, where(addr), value))
+  addr = value + offset
+end
+print(string.format('END 0x%%x%%s', addr, where(addr)))
+local n = readable(addr, size)
+if n == 0 then print('FAIL nothing readable at the end of the chain'); return end
+print('DATA ' .. Memory.read(addr, n):gsub('.', function(c) return string.format('%%02x', c:byte()) end))
+"""
+
+
+@tool(read_only=True)
+def renef_pointer_chain(base: str, offsets: Optional[list[Union[int, str]]] = None,
+                        size: int = 16) -> str:
+    """Follow a chain of 64-bit pointers in one call and hexdump what is at its end.
+    base: an address, or "libfoo.so+0x1234". The pointer at base is read, offsets[0]
+    is added and the pointer there is read, and so on; the last offset is added but
+    not followed, so [0x10, 0x8] ends at [[base] + 0x10] + 0x8. No offsets: where the
+    pointer at base points. Offsets are integers or strings, and may be negative.
+    Shows each step, with library+offset where there is one. A null or bad pointer
+    stops the chain and is reported; it does not crash the target.
+    size: bytes to dump at the end, up to 4096."""
+    _require_session()
+    module, plus, offset = base.strip().rpartition("+")
+    if plus:
+        start = _to_int(offset.strip(), "base offset")
+        name = quote(module.strip())
+    else:
+        start, name = _to_int(base, "base"), "nil"
+    steps = []
+    for value in offsets or []:
+        try:
+            steps.append(int(value, 0) if isinstance(value, str) else int(value))
+        except ValueError as e:
+            raise ValueError(
+                f"offsets must be integers (dec or 0x-prefixed), got {value!r}") from e
+    if len(steps) > 32:
+        raise ValueError("at most 32 offsets")
+    size = max(1, min(int(size), MAX_MEM_READ))
+    out = _run_lua(
+        _POINTER_CHAIN_LUA % f"{name}, 0x{start:x}, {{{', '.join(map(str, steps))}}}, {size}",
+        total_cap=20.0)
+    shown: list[str] = []
+    for line in out.splitlines():
+        kind, _, rest = line.partition(" ")
+        if kind == "FAIL":
+            raise RenefError("\n".join(["pointer chain stopped: " + rest, *shown]))
+        if kind == "END":
+            end = int(rest.split()[0], 16)
+            shown.append(f"end: {rest}")
+        elif kind == "DATA":
+            shown.append(_hexdump(bytes.fromhex(rest), end))
+        else:
+            shown.append(line)
+    return "\n".join(shown)
 
 
 @tool(destructive=True)

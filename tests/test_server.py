@@ -331,6 +331,61 @@ class StatusTests(unittest.TestCase):
         self.assertIn("pong (reachable)", out)
 
 
+class PointerChainTests(unittest.TestCase):
+    def setUp(self):
+        active = mock.patch.object(server.MANAGER, "is_active", return_value=True)
+        active.start()
+        self.addCleanup(active.stop)
+
+    def chain(self, reply, *args, **kwargs):
+        with mock.patch.object(server.MANAGER, "exec", return_value=(False, reply)) as ex:
+            try:
+                return server.renef_pointer_chain(*args, **kwargs)
+            finally:
+                self.lua = ex.call_args.args[0] if ex.called else ""
+
+    def test_arguments_reach_the_script(self):
+        self.chain("END 0x10", "libstdc++.so+0x20", [16, "0x8", "-0x4"], size=9999)
+        self.assertIn('= "libstdc++.so", 0x20, {16, 8, -4}, 4096\n', self.lua)
+        self.chain("END 0x10", "0xb400007000000000")
+        self.assertIn("= nil, 0xb400007000000000, {}, 16\n", self.lua)
+        self.assertNotIn("%%", self.lua)
+
+    def test_steps_and_dump(self):
+        out = self.chain("0x7000  liba.so+0x10 -> 0x8000\nEND 0x8010\nDATA 41420000",
+                         "liba.so+0x10", [0x10])
+        self.assertIn("0x7000  liba.so+0x10 -> 0x8000\nend: 0x8010\n0x0000000000008010  41 42", out)
+
+    def test_broken_chain_is_an_error_with_the_steps_so_far(self):
+        with self.assertRaisesRegex(server.RenefError, "0x10\n0x7000 -> 0x0"):
+            self.chain("0x7000 -> 0x0\nFAIL cannot read a pointer at 0x10", "0x7000", [16, 0])
+
+    def test_bad_arguments_send_nothing(self):
+        for args in (("libfoo.so",), ("libfoo.so+x",), ("0x10", ["y"]), ("0x10", [1] * 33)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.chain("", *args)
+            self.assertEqual(self.lua, "")
+
+
+class ReadGuardTests(unittest.TestCase):
+    """Memory.read* on an unmapped address kills the target, so each read asks first."""
+
+    def test_every_read_checks_the_address(self):
+        with mock.patch.object(server.MANAGER, "is_active", return_value=True):
+            for call, guarded in (
+                    (lambda: server.renef_mem_read("0x1000", 8),
+                     "readable(0x1000, 8) == 8 and Memory.read("),
+                    (lambda: server.renef_mem_read_value("0x1000", 8),
+                     "readable(0x1000, 8) == 8 and Memory.readU64("),
+                    (lambda: server.renef_mem_read_string("0x1000", 8),
+                     "n = readable(0x1000, 8); local s = n > 0 and Memory.readString(")):
+                with mock.patch.object(server.MANAGER, "exec",
+                                       return_value=(False, "__MEMFAIL__ __NIL__")) as ex:
+                    with self.assertRaisesRegex(server.RenefError, "unmapped"):
+                        call()
+                self.assertIn(guarded, ex.call_args.args[0])
+
+
 class MemValueTests(unittest.TestCase):
     def setUp(self):
         self.active = mock.patch.object(server.MANAGER, "is_active", return_value=True)

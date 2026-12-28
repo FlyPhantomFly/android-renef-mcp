@@ -5,21 +5,24 @@ the two hook backends, passive memory forensics, performance limits, running
 your own binaries, and the finer points of sessions. Nothing here is required
 reading — reach for a section when you hit the thing it describes.
 
-## The line protocol, in detail
+## The wire protocol, in detail
 
-This package talks to `renef_server` in Renef's original **line mode**. Knowing
-how it frames a reply explains every timeout and "still busy" message you'll
-see.
+Knowing how a reply is framed explains every timeout and "still busy" message
+you'll see.
 
+- **Framed requests.** Since Renef 0.4.0 a command can be sent with an id and its
+  length, and the server ends the reply with a marker carrying that id. This
+  package asks for it when it connects. The reply then ends exactly at the
+  marker, with no waiting for silence, and late output of a command that timed
+  out is recognized by its id and dropped.
+- **Line mode, for older servers.** Without framing, an `exec` ends at the marker
+  described next, and every other command when the stream goes **quiet** for a
+  short interval (0.2–1.0s depending on the command) or a total cap is reached.
 - **Per-command nonce marker.** Each `renef_exec` wraps your Lua so that when it
   finishes, the agent prints a success marker carrying a random nonce
-  (`✓ Lua executed [a1b2c3d4]`), or an error marker (`✗ Lua ...`). The client
-  reads lines until it sees *that* marker, so another script printing the words
-  "Lua executed" can't fool it.
-- **Quiet detection for unmarked replies.** Commands that aren't `exec`
-  (`events`, `rpc`, `memdump`, status pings) have no marker; the client reads
-  until the stream goes **quiet** for a short interval (0.2–1.0s depending on the
-  command) or a total cap is reached.
+  (`✓ Lua executed [a1b2c3d4]`), or an error marker (`✗ Lua ...`). It tells a
+  script that completed from one that did not, in both modes, and another script
+  printing the words "Lua executed" can't fool it.
 - **Timeouts never resend.** If a command doesn't complete within its cap, the
   client reports a timeout but **does not resend** — the script may still be
   running in the target. Internally it flags the connection as needing a

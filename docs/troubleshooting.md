@@ -21,8 +21,9 @@ you don't need either.
 
 - **The first time, that's normal** — you haven't deployed yet. Run
   `renef_server_deploy()` then `renef_server_start()`.
-- **After a reboot**, `/data/local/tmp` is wiped, so the binaries are gone.
-  Deploy and start again.
+- **After a reboot** the server is not running. The binaries normally stay in
+  `/data/local/tmp`, so `renef_server_start()` is enough; deploy again only if it
+  says they are missing.
 - **"did not start (no pid)"** usually means the device isn't actually rooted,
   or `su` didn't grant root. Check `renef_server_logs()` for the reason.
 

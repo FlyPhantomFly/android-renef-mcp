@@ -2,6 +2,12 @@
 
 Protocol notes (learned from renef server sources):
 - The device server is single-client: one connection handles all commands.
+- Since Renef 0.4.0 the server takes framed requests: "@req <id> <len>\\n" and
+  the command, answered by its output and "\\x1e@done <id>[ ev=<n>]\\n".  The
+  client asks for this once per connection and uses it when the server knows
+  it: a reply then ends exactly at its marker, and output of a command that
+  timed out is told apart by its id.  An older server gets line mode, where a
+  reply ends when the stream goes quiet; the notes on line mode below are for it.
 - Commands are text lines; multi-line payloads (Lua scripts) are fine when sent
   as one write ending in a single trailing "\\n".
 - `exec` runs a generated wrapper, not the user's text: the user script is sent
@@ -54,6 +60,10 @@ _SERVER_FAILURE_RE = re.compile(
 MAX_TIMEOUT = 600.0
 MAX_FULL_SCAN_TIMEOUT = 120.0
 
+# End of the reply to a framed request (upstream src/librenef/include/renef/framing.h).
+# ev= is the number of hook output lines waiting on the server.
+_DONE_RE = re.compile(rb"\x1e@done (\d+)(?: ev=(\d+))?\n")
+
 _PACKAGE_RE = re.compile(r"^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+$")
 
 
@@ -100,6 +110,15 @@ class RenefClient:
         self.target_label: str = ""
         # Set when a command timed out and late agent output may still arrive.
         self._needs_resync: bool = False
+        self._reset_framing()
+
+    def _reset_framing(self) -> None:
+        self.framed: bool = False
+        self.pending_events: int = 0  # hook output lines waiting on the server
+        self._inbuf = bytearray()
+        self._outstanding: list[int] = []  # requests whose marker has not arrived
+        # A random start, so that a script cannot print the marker of its own request.
+        self._last_id: int = int.from_bytes(os.urandom(5), "big") + 1
 
     # -- connection ----------------------------------------------------------
 
@@ -120,6 +139,24 @@ class RenefClient:
                 f"cannot connect to renef_server at {self.host}:{self.port} ({e}). "
                 "Is the server running on the device: adb shell \"su -c '/data/local/tmp/renef_server'\"?"
             ) from e
+        self._negotiate()
+
+    def _negotiate(self) -> None:
+        """Find out whether the server takes framed requests."""
+        req_id = self._send_framed("ping")
+        # A server without framing answers the request as an unknown command.
+        text, self.framed = self._read_framed(req_id, 1.5)
+        if not text and not self.framed:
+            text, self.framed = self._read_framed(req_id, 3.5)
+        if not text and not self.framed:
+            self.close()
+            raise RenefError(
+                f"renef_server at {self.host}:{self.port} accepted the connection but does "
+                "not answer. It handles one client at a time, so another one may be "
+                "connected; otherwise try renef_server_restart."
+            )
+        if not self.framed:
+            self._reset_framing()
 
     def close(self) -> None:
         if self._sock is not None:
@@ -131,6 +168,7 @@ class RenefClient:
         self.pid = -1
         self.target_label = ""
         self._needs_resync = False
+        self._reset_framing()
 
     # -- low-level read ------------------------------------------------------
 
@@ -236,10 +274,56 @@ class RenefClient:
             return first == "OK" or first.startswith(("OK ", "FAIL", "ERROR"))
         return False
 
+    def _send_framed(self, cmd: str) -> int:
+        """Send one framed request and return its id."""
+        payload = cmd.rstrip("\n").encode(errors="replace") + b"\n"
+        self._last_id += 1
+        self._send_bytes(b"@req %d %d\n" % (self._last_id, len(payload)) + payload)
+        self._outstanding.append(self._last_id)
+        return self._last_id
+
+    def _read_framed(self, req_id: int, total_cap: float) -> tuple[str, bool]:
+        """Read the reply to *req_id*. Returns (text, complete).
+
+        The server answers in order, so what comes before the marker of an older
+        request belongs to that one and is dropped.
+        """
+        start = time.monotonic()
+        pos = 0
+        while True:
+            m = _DONE_RE.search(self._inbuf, pos)
+            if m:
+                done_id, waiting = int(m.group(1)), int(m.group(2) or 0)
+                if done_id not in self._outstanding:  # printed by a script
+                    pos = m.end()
+                    continue
+                text = bytes(self._inbuf[:m.start()])
+                del self._inbuf[:m.end()]
+                pos = 0
+                self._outstanding = [i for i in self._outstanding if i > done_id]
+                if done_id == req_id:
+                    self.pending_events = waiting
+                    return text.decode(errors="replace"), True
+                continue
+            # Look at the start of an incomplete marker again, but at nothing before it.
+            tail = self._inbuf.rfind(b"\x1e", pos)
+            if tail >= 0 and b"\n" not in self._inbuf[tail:]:
+                pos = tail
+            else:
+                pos = len(self._inbuf)
+            if time.monotonic() - start > total_cap:
+                mine = self._outstanding[0] == req_id
+                text = bytes(self._inbuf[:pos]) if mine else b""
+                del self._inbuf[:pos]
+                return text.decode(errors="replace"), False
+            self._inbuf += self._recv() or b""
+
     def _send(self, cmd: str) -> None:
         self.connect()
+        self._send_bytes(cmd.rstrip("\n").encode(errors="replace") + b"\n")
+
+    def _send_bytes(self, payload: bytes) -> None:
         assert self._sock is not None
-        payload = cmd.rstrip("\n").encode(errors="replace") + b"\n"
         try:
             # connect() leaves a 5s timeout and reads use 0.1s; a large script
             # over adb needs longer than either.
@@ -256,14 +340,23 @@ class RenefClient:
             return
         nonce = os.urandom(4).hex()
         self._needs_resync = False
-        self._send(self._exec_command("", nonce, total_cap))
-        _, seen = self._read_until_marker(nonce, total_cap, stop_on_failure=False)
+        _, seen = self._run_exec("", nonce, total_cap, stop_on_failure=False)
         if not seen:
             self._needs_resync = True
             raise RenefError(
                 "the target is still busy with an earlier command, so this one was "
                 "not sent. Try again later, or use renef_disconnect and attach again."
             )
+
+    def _run_exec(self, user_lua: str, nonce: str, total_cap: float,
+                  stop_on_failure: bool = True) -> tuple[str, bool]:
+        """Send one wrapped script. Returns (reply, whether the script completed)."""
+        cmd = self._exec_command(user_lua, nonce, total_cap)
+        if self.framed:
+            text, _ = self._read_framed(self._send_framed(cmd), total_cap)
+            return text, f"{MARK_OK} [{nonce}]\n" in text
+        self._send(cmd)
+        return self._read_until_marker(nonce, total_cap, stop_on_failure)
 
     def _command(
         self,
@@ -276,6 +369,11 @@ class RenefClient:
         self.connect()
         if resync and self._needs_resync:
             self._resync_agent()
+        if self.framed:
+            text, complete = self._read_framed(self._send_framed(cmd), total_cap)
+            if not complete and resync:
+                self._needs_resync = True
+            return text
         self._send(cmd)
         return self._read_response(
             quiet_seconds=quiet_seconds,
@@ -378,8 +476,7 @@ class RenefClient:
         if self._needs_resync:
             self._resync_agent()
         nonce = os.urandom(4).hex()
-        self._send(self._exec_command(user_lua, nonce, total_cap))
-        raw, seen = self._read_until_marker(nonce, total_cap)
+        raw, seen = self._run_exec(user_lua, nonce, total_cap)
         if seen:
             return self._interpret_exec(raw, nonce)
 
@@ -555,9 +652,14 @@ class RenefClient:
         expr = expr.replace("\n", " ").replace("\r", " ").strip()
         if not expr:
             raise ValueError("rpc expression is empty")
-        raw = self._command(f"rpc {expr}", quiet_seconds=0.4,
+        self.connect()
+        # Without the flag the server gives up after 30 silent seconds.
+        flag = f"--timeout {math.ceil(timeout)} " if self.framed else ""
+        raw = self._command(f"rpc {flag}{expr}", quiet_seconds=0.4,
                             total_cap=timeout, resync=True)
         text = raw.strip()
+        if text.startswith("ERROR: rpc got no completion"):
+            self._needs_resync = True
         if not text:
             self._needs_resync = True
             raise RenefError(
@@ -578,9 +680,16 @@ class RenefClient:
 
     def _read_until_sentinel(self, cmd: str, sentinels: tuple[str, ...],
                              total_cap: float) -> str:
-        """Send cmd, read until a line starts with one of *sentinels* or the cap."""
+        """Send cmd and read its reply; in line mode that ends at a line that starts
+        with one of *sentinels*, or at the cap."""
         if self._needs_resync:
             self._resync_agent()
+        self.connect()
+        if self.framed:
+            text, complete = self._read_framed(self._send_framed(cmd), total_cap)
+            if not complete:
+                self._needs_resync = True
+            return text.strip("\n")
         self._send(cmd)
         buf = bytearray()
         start = time.monotonic()
@@ -606,6 +715,8 @@ class RenefClient:
         self.connect()
         if self._needs_resync:
             self._resync_agent()
+        if self.framed:
+            return self._watch_text(self._watch_framed(max(0.5, seconds)))
         self._send("watch")
         collected: list[bytes] = []
         deadline = time.monotonic() + max(0.5, seconds)
@@ -632,7 +743,26 @@ class RenefClient:
             if data is not None:
                 collected.append(data)
                 last_activity = time.monotonic()
-        text = b"".join(collected).decode(errors="replace")
+        return self._watch_text(b"".join(collected).decode(errors="replace"))
+
+    def _watch_framed(self, seconds: float) -> str:
+        req_id = self._send_framed("watch")
+        received = self._inbuf  # still holds the output if the connection is lost
+        try:
+            text, complete = self._read_framed(req_id, seconds)
+            if not complete:
+                # Any byte makes the server leave watch mode.
+                self._send_bytes(b"\n")
+                rest, _ = self._read_framed(req_id, 5.0)
+                text += rest
+        except ConnectionLost as e:
+            got = received.decode(errors="replace").strip()
+            raise ConnectionLost(
+                str(e) + (f"\noutput before that:\n{got}" if got else "")) from e
+        return text
+
+    @staticmethod
+    def _watch_text(text: str) -> str:
         # Drop the watch banner, and completion markers that a server without an
         # event channel forwards from the agent socket.
         return "\n".join(

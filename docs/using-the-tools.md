@@ -160,6 +160,19 @@ renef_mem_write_value("0x7fff0000", 42, size=4)      # integer, verified
 renef_mem_patch("0x774df19024", "1f2003d5")          # handles read-only code pages
 ```
 
+To get from a global to a field of an object, follow the pointers in one call:
+
+```
+renef_pointer_chain("libfoo.so+0x1234", ["0x10", "0x8"], size=32)
+```
+
+That reads the pointer at `libfoo.so+0x1234`, adds `0x10`, reads the pointer
+there, adds `0x8` and dumps 32 bytes. The last offset is added but not followed.
+Each step is shown, so you see where a chain breaks.
+
+The read tools check that an address is mapped and readable first, so a wrong
+one gives you an error and not a dead app. The write tools don't check.
+
 To see the memory layout first:
 
 ```

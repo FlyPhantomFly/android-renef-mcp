@@ -10,14 +10,16 @@ This skill checks the wire-level assumptions that were learned the hard way. Eve
 ## Trust model
 
 - Server is single-client. One TCP connection, one lock, one attached target.
-- Our client uses the server's **legacy line mode**, which has no request IDs. Responses are framed by a Lua marker we print ourselves, and stale bytes can be relayed by the *next* command.
-- Since 0.4.0 the server also accepts framed requests: `@req <id> <len>\n<payload>`, answered by output plus `\x1e@done <id>[ ev=<n>]\n` (upstream `src/librenef/include/renef/framing.h`). The client does not use them yet. Judge the marker, resync and quiet-period code as line-mode workarounds, not as server limits.
+- Since 0.4.0 the server accepts framed requests: `@req <id> <len>\n<payload>`, answered by output plus `\x1e@done <id>[ ev=<n>]\n` (upstream `src/librenef/include/renef/framing.h`). `connect()` probes with a framed `ping` and sets `framed`. A server that accepts the connection but stays silent is an error, not a line-mode server.
+- An older server gets **line mode**, which has no request IDs: stale bytes can be relayed by the *next* command. Judge the quiet-period and acknowledgement code as line-mode workarounds.
 - Since 0.4.0 hook and trace output travels on a separate event channel. The server buffers it, and only `events` and `watch` deliver it.
 - The device agent is a native trampoline/hook engine. 0.4.0 keeps the agent's own calls out of native hooks, but very hot functions still flood the output queue and slow the target.
 
 ## Checks
 
 ### Exec framing (`client.py`)
+
+0. Framed mode: `_read_framed` accepts only markers of requests it sent (`_outstanding`), drops what came before an older one, and handles a marker split over reads. Ids start at a random number, so a script cannot print its own marker. A framed reply that ends is not proof that the script did: the nonce marker still decides that, because the agent may be busy after the server gave up.
 
 1. `wrap_lua()` sends the user script as a quoted string to `load(..., "=script")` and `pcall`s the result, so compile errors are ordinary errors. The success marker and the error line both carry a per-exec nonce; `_read_until_marker` waits for that exact marker, then for the agent's `OK`/`ERROR` acknowledgement line.
 2. `exec --timeout <s> \n<wrapper>`: the server's silence limit matches the caller's timeout; the newline makes older servers see a Lua comment.
@@ -41,6 +43,7 @@ This skill checks the wire-level assumptions that were learned the hard way. Eve
 
 ### Failure paths
 
+- `Memory.read*` in the agent dereferences any address, and a bad one kills the app. Every read tool goes through `readable()` (`_READABLE_LUA`); a new one must too.
 - A Lua compile error must come back as an error with the parser message, in well under a second.
 - EOF or a send failure raises `ConnectionLost` and closes the client (`pid = -1`), so `is_active()` turns false. `renef_server_stop`/`restart` call `MANAGER.disconnect()` after the kill.
 - There is one limit per exec (`total_cap`), passed to the server as `--timeout`. A silent script is not a timeout until that limit.
@@ -57,12 +60,12 @@ This skill checks the wire-level assumptions that were learned the hard way. Eve
 ### Content / docs
 
 17. Vendored Lua scripts and technique docs keep their upstream license attribution (MIT for ahmeth4n scripts, Apache-2.0 for Renef examples); their loaders reject path traversal (`Path(name).stem`).
-18. README tool count matches `tools/list` (49); tool descriptions match actual behavior; gotchas live in tool descriptions, not the README.
-19. `events`/`rpc` read over legacy quiet detection; passive `memdump` reads until `MEMDUMP_END`/`MEMDUMP_ERROR`. A timeout on any of them sets `_needs_resync`.
+18. README tool count matches `tools/list` (50); tool descriptions match actual behavior; gotchas live in tool descriptions, not the README.
+19. In line mode `events`/`rpc` read over quiet detection and passive `memdump` reads until `MEMDUMP_END`/`MEMDUMP_ERROR`. `rpc` passes `--timeout` only in framed mode. A timeout on any of them sets `_needs_resync`.
 
 ## Method
 
 1. Read the relevant source with line numbers; quote the exact code for each finding.
 2. Prefer a deterministic offline reproduction: a fake socket in a unit test for framing, a temp dir for deploy, a patched `adb.device_adb` (device commands) or `adb.run_adb` (adb itself) for shell calls.
-3. Only use the live device for behavior that cannot be reproduced offline; record server/target state before and after.
+3. Only use the live device for behavior that cannot be reproduced offline; record server/target state before and after. If attach kills the app with `SIGTRAP`, see `../renef-instrumentation/references/susfs.md`.
 4. Output: prioritized `file:line` list with impact, evidence, and the smallest fix. Separate confirmed bugs from hypotheses; do not edit product code.

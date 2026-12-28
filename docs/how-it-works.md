@@ -99,10 +99,9 @@ explicit `renef_resume`) lets the app run.
 
 ## The wire protocol, briefly
 
-You never see this, but it explains a couple of behaviors. This package talks to
-`renef_server` in its original **line mode**: it sends a command, then reads
-lines back until a **completion marker** (a unique nonce) tells it the reply is
-done. That's why:
+You never see this, but it explains a couple of behaviors. This package sends
+`renef_server` one command at a time and reads until a **completion marker**
+tells it the reply is done. That's why:
 
 - A command that doesn't finish in time reports a **timeout** but is never
   resent — it may still be running, and the next call waits for the target to
@@ -112,10 +111,8 @@ done. That's why:
   non-blocking poll). Output from a hook that *your own* `renef_exec` triggers
   comes back in that same reply, because you caused it inline.
 
-(Renef 0.4.0 also has a newer *framed* protocol. This package deliberately stays
-on line mode, which is simple and battle-tested here; the newer
-[ahmeth4n/renef-mcp](https://github.com/ahmeth4n/renef-mcp) uses the framed one.
-See the project README for the full comparison.)
+With Renef 0.4.0 or newer the marker comes from the server (its *framed*
+protocol); with an older server the package falls back to its own.
 
 ## Getting the binaries
 

@@ -31,7 +31,7 @@ class ToolRegistryTests(unittest.TestCase):
         cls.tools = asyncio.run(collect())
 
     def test_tool_count(self):
-        self.assertEqual(len(self.tools), 49)
+        self.assertEqual(len(self.tools), 50)
 
     def test_dead_hook_type_absent(self):
         self.assertNotIn("hook_type", input_schema(self.tools["renef_attach"])["properties"])
