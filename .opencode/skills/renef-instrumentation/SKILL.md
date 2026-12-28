@@ -44,7 +44,8 @@ The first `renef_exec` or `renef_load_script` after a spawn resumes the app. Hoo
 
 Many of these have a dedicated tool, so you rarely hand-write the Lua:
 `renef_find_export`, `renef_disassemble`, `renef_memory_map` (attached target) or
-`renef_memdump` (any pid, no injection), `renef_replace` / `renef_revert`,
+`renef_memdump` (any pid, no injection), `renef_pointer_chain` (a global to a
+field of an object, instead of one read per pointer), `renef_replace` / `renef_revert`,
 `renef_trace_syscalls`, `renef_java_classes`, and `renef_rpc` for a single value
 as JSON. `renef_events` polls buffered hook output without holding a watch
 window; `renef_spawn(hold=true)` keeps the process paused across several calls;
@@ -83,7 +84,7 @@ An empty watch means the code path did not run or the hook is in the wrong place
 | `connection to renef_server lost` | The server or app died; the session is already closed. Check `renef_status`, then attach or spawn again |
 | `The target process or its agent is gone` | Same: the session is closed |
 | `full-process scan did not finish within Ns` | Raise `timeout` (up to 120), or pass `module=` |
-| The target dies right after attach or spawn with `SIGTRAP (TRAP_BRKPT)` at an address ending in `060` | The injector could not `dlopen` `/data/local/tmp/libagent.so`. A root-hiding module (for example SUSFS `sus_path.txt`) hides `/data/local/tmp` from apps. Tell the user; do not change their hiding config yourself |
+| The target dies right after attach or spawn with `SIGTRAP (TRAP_BRKPT)` at an address ending in `060` | The injector could not `dlopen` `/data/local/tmp/libagent.so`. A root-hiding module (for example SUSFS `sus_path.txt`) hides `/data/local/tmp` from apps. Tell the user and ask before changing it; [references/susfs.md](references/susfs.md) has the steps to unhide it for a test and to restore it |
 
 After a crash or timeout, check that the app is still alive before trusting later results.
 

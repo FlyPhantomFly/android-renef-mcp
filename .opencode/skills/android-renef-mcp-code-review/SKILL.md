@@ -9,7 +9,7 @@ A review is a judgment about whether the change is correct, safe, tested, and co
 
 ## Standing facts about this repo
 
-- stdio MCP server (`FastMCP("renef")`), 49 tools, one `renef_*` namespace. Tools are registered with `tool()`, which runs them in worker threads.
+- stdio MCP server (`FastMCP("renef")`), 50 tools, one `renef_*` namespace. Tools are registered with `tool()`, which runs them in worker threads.
 - Runs on `mcp` 1.x and 2.x: `server.py` imports `FastMCP`/`MCPServer` and `ToolError` with a try/except, and the `tool()` decorator re-raises non-`ToolError` exceptions as `ToolError` (2.x hides other messages). Tests use `tests/mcpcompat.py`; CI runs the suite under both majors.
 - Each `@tool()` carries a read-only or destructive annotation (or neither for arbitrary side effects like `renef_exec`).
 - One single-client text-protocol connection to `renef_server` on the device (adb forward tcp:1907). The client holds the connection for the whole process; everything is serialized by `SessionManager`'s RLock.
@@ -55,6 +55,8 @@ Read `references/review-checklist.md` first. Focus on changed files, then contra
 - the evidence (command output, test, or quoted code)
 - severity (High / Medium / Low) and confidence
 - the smallest correct fix
+
+If a device test makes the app crash on attach with `SIGTRAP`, see `../renef-instrumentation/references/susfs.md`: SUSFS hides the agent, and unhiding it needs the user's go-ahead.
 
 Do not report style preferences as defects. Do not call a test failure a code bug until you have separated code, environment, and test-harness causes. Use the sibling `renef-protocol-audit` skill for deep protocol/framing reviews.
 
