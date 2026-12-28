@@ -1290,7 +1290,9 @@ def renef_trace_syscalls(names: str = "", category: str = "", seconds: float = 5
     Give either names (comma/space separated, e.g. "openat,connect") or a
     category ("file", "network", "memory", "process" or "ipc"). The target is
     exercised from outside (adb or by hand) during the window. Installs the
-    trace, watches for `seconds` (capped at 60), then stops tracing."""
+    trace, watches for `seconds` (capped at 60), then stops tracing.
+    Stopping can crash a busy app (a fault in the Renef 0.4.0 agent); the reply
+    says so. Naming the few syscalls you need is safer than a category."""
     _require_session()
     seconds = max(0.5, min(float(seconds), 60.0))
     cat = category.strip().lower()
@@ -1313,7 +1315,7 @@ def renef_trace_syscalls(names: str = "", category: str = "", seconds: float = 5
     # in legacy mode a flooding category trace never desyncs a bounded
     # request/response, and rpc keeps install/stop replies clean (event output
     # is held in the agent buffer, never appended to a command reply).
-    def _trace(client) -> tuple[str, str]:
+    def _trace(client) -> tuple[str, str, bool]:
         reply = client.rpc(install, timeout=15.0)
         m = re.search(r'"value"\s*:\s*([0-9]+)', reply)
         count = f"{m.group(1)} syscalls armed" if m else "armed"
@@ -1330,13 +1332,18 @@ def renef_trace_syscalls(names: str = "", category: str = "", seconds: float = 5
         if tail:
             collected.append(tail)
         try:
-            client.rpc("Syscall.stop()", timeout=15.0)
+            stopped = '"ok":true' in client.rpc("Syscall.stop()", timeout=15.0)
         except RenefError:
-            pass
-        return count, "\n".join(collected).strip()
+            stopped = False
+        return count, "\n".join(collected).strip(), stopped
 
-    installed, out = MANAGER.with_target(_trace)
+    installed, out, stopped = MANAGER.with_target(_trace)
     header = f"traced ({installed}); stopped after {seconds:g}s"
+    if not stopped:
+        header = (
+            f"traced ({installed}) for {seconds:g}s, but the trace could not be stopped: "
+            "the app has probably crashed. Check it, then attach or spawn again."
+        )
     return _truncate(f"{header}\n{out}" if out else f"{header}\n(no syscalls seen in the window)")
 
 

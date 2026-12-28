@@ -248,6 +248,16 @@ class ExtensionToolTests(unittest.TestCase):
         self.assertIn("openat", out)
         self.assertIn("2 syscalls armed", out)
 
+    def test_trace_syscalls_says_when_it_could_not_stop(self):
+        for reply in ('{"ok":false,"error":"x"}', server.RenefError("rpc returned nothing")):
+            fake = mock.Mock()
+            fake.rpc.side_effect = ['{"ok":true,"value":1}', reply]
+            fake.events.return_value = ""
+            with mock.patch.object(server.MANAGER, "with_target",
+                                   side_effect=lambda fn: fn(fake)):
+                out = server.renef_trace_syscalls(names="openat", seconds=0.5)
+            self.assertIn("could not be stopped", out)
+
     def test_java_classes_filters_in_agent(self):
         with mock.patch.object(server, "_run_lua",
                                return_value="okhttp3.OkHttpClient\n__COUNT__ 1 1") as run:

@@ -338,15 +338,32 @@ class RenefClient:
         if not self.connected():
             self._needs_resync = False
             return
+        busy = RenefError(
+            "the target is still busy with an earlier command, so this one was "
+            "not sent. Try again later, or use renef_disconnect and attach again."
+        )
+        if self._outstanding:
+            # Wait for the earlier request itself: a no-op sent now would only
+            # queue behind it and keep the server occupied for longer.
+            _, complete = self._read_framed(self._outstanding[-1], total_cap)
+            if not complete:
+                raise busy
         nonce = os.urandom(4).hex()
         self._needs_resync = False
-        _, seen = self._run_exec("", nonce, total_cap, stop_on_failure=False)
+        text, seen = self._run_exec("", nonce, total_cap, stop_on_failure=False)
         if not seen:
+            if self.framed and self._target_gone(text):
+                raise self._lost("the target process or its agent is gone")
             self._needs_resync = True
-            raise RenefError(
-                "the target is still busy with an earlier command, so this one was "
-                "not sent. Try again later, or use renef_disconnect and attach again."
-            )
+            raise busy
+
+    @staticmethod
+    def _target_gone(text: str) -> bool:
+        """Whether a server failure means that there is no agent any more."""
+        failure = text.strip("\n").rsplit("\n", 1)[-1]
+        return bool(_SERVER_FAILURE_RE.match(failure)) and not any(
+            why in failure
+            for why in ("without output", "still busy", "Lua execution failed"))
 
     def _run_exec(self, user_lua: str, nonce: str, total_cap: float,
                   stop_on_failure: bool = True) -> tuple[str, bool]:

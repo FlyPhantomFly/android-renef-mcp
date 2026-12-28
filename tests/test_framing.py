@@ -4,7 +4,7 @@ import unittest
 from unittest import mock
 
 from renef_mcp import client as client_module
-from renef_mcp.client import RenefClient, RenefError
+from renef_mcp.client import ConnectionLost, RenefClient, RenefError
 
 from helpers import FakeSocket, FastClock, FramedServer, Responder, lua_done
 
@@ -73,7 +73,18 @@ class FramingTests(unittest.TestCase):
         c.exec("slow()", total_cap=2.0)
         with self.assertRaisesRegex(RenefError, "still busy"):
             c.exec("write_something()")
-        self.assertFalse([cmd for cmd in server.commands if "write_something" in cmd])
+        self.assertEqual(len(server.commands), 2)  # the ping and slow(): nothing was queued
+
+    def test_a_dead_target_is_not_called_busy(self):
+        server = FramedServer(lambda cmd: None)
+        c = self.connect(server)
+        with self.assertRaises(RenefError):
+            c.rpc("f()", timeout=2.0)
+        server.handler = lambda cmd: b"ERROR: Failed to connect to agent\n"
+        server.release(b"ERROR: rpc got no completion from target (agent connection closed)\n")
+        with self.assertRaisesRegex(ConnectionLost, "is gone"):
+            c.events()
+        self.assertFalse(c.connected())
 
     def test_marker_printed_by_a_script_is_output(self):
         fake = "\x1e@done 1\nafter\n"

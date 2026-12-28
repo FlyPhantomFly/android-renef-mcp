@@ -128,7 +128,7 @@ def list_packages(third_party_only: bool = False) -> list[str]:
     return sorted(pkgs)
 
 
-def list_processes(limit: int = 300) -> list[dict]:
+def list_processes() -> list[dict]:
     """Running userland processes via adb: [{'pid': int, 'name': str}, ...]."""
     out = device_adb("shell", "ps", "-A", "-o", "PID,NAME", timeout=30.0)
     procs = []
@@ -143,6 +143,4 @@ def list_processes(limit: int = 300) -> list[dict]:
         if name.startswith("["):  # kernel thread
             continue
         procs.append({"pid": int(pid_s), "name": name})
-        if len(procs) >= limit:
-            break
     return procs

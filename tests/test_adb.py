@@ -29,6 +29,18 @@ def env(**values):
     return mock.patch.dict(os.environ, clean, clear=True)
 
 
+class ListProcessesTests(unittest.TestCase):
+    def test_the_newest_app_is_listed_on_a_busy_phone(self):
+        # ps lists by pid, so the app started last comes last.
+        lines = ["  PID NAME                       ", "    1 init", "    2 [kthreadd]"]
+        lines += [f"{pid:5} com.android.systemui" for pid in range(2428, 2828)]
+        lines += ["16494 com.liuzh.deviceinfo"]
+        with mock.patch.object(adb, "device_adb", return_value="\n".join(lines)):
+            procs = adb.list_processes()
+        self.assertEqual(procs[-1], {"pid": 16494, "name": "com.liuzh.deviceinfo"})
+        self.assertEqual(len(procs), 402)
+
+
 class SerialTests(unittest.TestCase):
     def test_several_devices_without_choice_is_an_error(self):
         with env(), mock.patch.object(adb, "run_adb", FakeAdb()):
